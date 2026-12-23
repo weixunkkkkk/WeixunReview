@@ -4,6 +4,18 @@
 
 应用离线运行，无需账号和 API 密钥。「保存给 AI 读取」会在访达中显示审片目录。你可以选择要分享的文件，应用不会自动上传视频或调用模型修改工程。
 
+## 下载与安装
+
+**[下载微醺审片台 1.1.0 · Mac 通用版（11.3 MB）](https://github.com/weixunkkkkk/WeixunReview/releases/download/v1.1.0/WeixunReview-1.1.0-macOS-universal.dmg)**　[发布说明与 SHA-256 校验值](https://github.com/weixunkkkkk/WeixunReview/releases/tag/v1.1.0)
+
+支持 macOS 14 及以上的 Apple 芯片和 Intel Mac。双击打开 DMG，将「微醺审片台」拖到旁边的「应用程序」文件夹，推出磁盘映像后从「应用程序」启动。无需安装开发工具或单独安装 FFmpeg。
+
+此版本使用本机临时签名，未经 Apple Developer ID 签名和公证。若系统提示无法验证开发者，请先核对下载来源和校验值，再参阅 [Apple 官方说明](https://support.apple.com/zh-cn/guide/mac-help/mh40616/mac)。如遇损坏、恶意软件警告或校验不符，请停止安装。
+
+部分 1080p H.264 MKV 在兼容播放时可能掉帧，连续播放建议使用 H.264 MP4。
+
+安装包动态链接 [FFmpeg](https://ffmpeg.org/) 9.0.3（LGPL 2.1 或更新版本）。[下载对应源码和构建脚本](https://github.com/weixunkkkkk/WeixunReview/releases/download/v1.1.0/WeixunReview-1.1.0-Source.zip)。
+
 ## 从源码运行
 
 需要 Xcode Command Line Tools 或 Xcode、支持 Swift 5.10 的工具链、Python 3.9 及以上版本和 Homebrew。双引擎构建在 Apple Silicon、Swift 6.1 和 FFmpeg 9 上验证。
@@ -16,7 +28,7 @@ Scripts/package_app.sh release
 open "$(cat build/last-0.txt)"
 ```
 
-打包脚本将界面、图标和解码组件装入 `build/` 下的新应用包，并使用本机临时签名。单独运行 `swift build` 只编译代码。此仓库提供源码，未附公证安装包。
+打包脚本将界面、图标和解码组件装入 `build/` 下的新应用包，并使用本机临时签名。单独运行 `swift build` 只编译代码。要重建上方的通用安装包，请按对应源码包里的 `BUILD.md` 操作。
 
 ## 第一次审片
 
@@ -102,4 +114,4 @@ Tests/review_session.sh
 
 项目源码采用 [MIT 许可证](LICENSE)。完整的上游声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
-打包脚本会从本机复制 FFmpeg 和相关动态库。分发编译后的应用前，请检查实际依赖及其许可和对应源码要求。启用了 GPL 组件的 FFmpeg 构建受 GPL 约束，详见 [FFmpeg 许可说明](https://ffmpeg.org/legal.html)。
+本地开发脚本 `Scripts/package_app.sh` 会从本机复制 FFmpeg 和相关动态库。分发自行编译的应用前，请检查实际依赖及其许可和对应源码要求。启用了 GPL 组件的 FFmpeg 构建受 GPL 约束，详见 [FFmpeg 许可说明](https://ffmpeg.org/legal.html)。
