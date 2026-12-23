@@ -69,7 +69,7 @@ h1{font-weight:650;letter-spacing:.03em;font-size:18px;white-space:nowrap}
 .viewer,.stage-wrap{display:flex;align-items:center;justify-content:center;flex:1;min-height:0;min-width:0;position:relative}
 .viewer{gap:15px;padding:14px 18px 13px 14px}
 .stage-wrap{height:100%;container-type:size}
-.video-box{position:relative;--ratio:1.777778;width:min(100cqw,calc(100cqh * var(--ratio)));aspect-ratio:var(--ratio);max-width:100%;max-height:100%;background:black;user-select:none}
+.video-box{position:relative;--ratio:1.777778;width:min(100cqw,calc(100cqh * var(--ratio)));aspect-ratio:var(--ratio);max-width:100%;max-height:100%;background:transparent;user-select:none}
 video,#drawCanvas{display:block;position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
 #drawCanvas{cursor:crosshair;touch-action:none;opacity:0}
 .video-box:not(.playing) #drawCanvas.marked{opacity:1}
@@ -100,7 +100,7 @@ button.empty-drop,.empty-drop:hover:not(:disabled),.empty-drop:active:not(:disab
 .caption-strip{justify-content:center;gap:12px;padding:4px 0 5px;height:47px}
 .caption-strip button{width:28px;height:28px;padding:0}
 .caption-strip .icon{width:17px;height:17px}
-.subtitle-bar{max-width:calc(100% - 84px);font-size:15px;letter-spacing:.03em;color:var(--text);font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;user-select:text}
+.subtitle-bar{max-width:calc(100% - 84px);font-size:15px;letter-spacing:.03em;color:var(--text);font-weight:500;text-align:center;line-height:1.35;white-space:normal;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;user-select:text}
 .subtitle-bar.muted{font-size:13px;color:var(--sub);font-weight:400;letter-spacing:0}
 .caption-strip:has(button:disabled+div+button:disabled) button{visibility:hidden}
 .timeline-wrap{height:49px;cursor:pointer;touch-action:none}
@@ -139,13 +139,29 @@ select{appearance:none;border:none;border-radius:8px;padding:0 30px 0 10px;heigh
 .speed select{font-size:13px;font-weight:550;background:transparent;font-variant-numeric:tabular-nums}
 
 
-.timeline-wrap{overflow:clip;overflow-clip-margin:10px}
+.timeline-wrap{position:relative}
+#timelineTip{position:absolute;bottom:100%;z-index:4;display:flex;align-items:center;gap:10px;pointer-events:none;
+  padding:7px 10px;border-radius:9px;background:#2c2939;border:1px solid #544965;box-shadow:0 5px 18px #0004;
+  font-size:12px;white-space:nowrap;max-width:min(310px,94%);transform:translateX(-50%)}
+#timelineTip b{color:var(--peach);font:600 12px var(--mono)}
+#timelineTip span{overflow:hidden;text-overflow:ellipsis}
+#timelineTip span:empty{display:none}
+#rangeBand{position:absolute;top:14px;bottom:1px;background:#73d4af35;border-inline:2px solid var(--green);pointer-events:none;min-width:2px}
 .sidebar{display:flex;flex-direction:column;min-height:0;min-width:0;background:var(--panel);border-left:1px solid var(--line);z-index:1}
 .stage-col{overflow:clip}
 .side-header{justify-content:space-between;padding:21px var(--sidepad) 16px;flex:none}
 .side-title{font-weight:600;font-size:17px;gap:9px;letter-spacing:.025em}
 #totalCount{font:550 12px var(--mono);color:var(--soft);background:#2c2c35;min-width:23px;text-align:center;padding:3px 6px;border-radius:7px}
 .badge-count{font-size:12px;color:var(--sub);font-variant-numeric:tabular-nums}
+.notes-heading{gap:8px;flex-wrap:wrap}
+.notes-heading .side-title{margin-right:auto}
+.notes-heading:has(#btnCompareTab:not([hidden])) #noteCount{display:none}
+#btnCompleteAll{gap:5px;padding:0 9px;height:29px;font-size:12px;color:var(--green);background:#223932}
+#btnCompleteAll .icon{width:15px;height:15px}
+#btnCompleteAll.undo{color:var(--lav);background:#322b42}
+#btnCompleteAll:hover:enabled{background:#2d4b41}
+#btnCompleteAll.undo:hover:enabled{background:#423757}
+#btnCompleteAll:disabled{color:var(--muted);background:var(--raised)}
 .filter-tabs{flex:none;display:grid;grid-template-columns:repeat(3,1fr);background:#101015;padding:4px;gap:2px;margin:0 var(--sidepad) 16px;border-radius:10px}
 .filter-tabs button{height:32px;padding:0 4px;color:#afafbf;border-radius:7px}
 .filter-tabs .active-tool,.filter-tabs .active-tool:hover:not(:disabled){background:#32323d;color:var(--text);box-shadow:0 1px 3px #0003,inset 0 0 0 1px #ffffff09;font-weight:600}
@@ -188,7 +204,6 @@ select{appearance:none;border:none;border-radius:8px;padding:0 30px 0 10px;heigh
 .composer-foot{gap:10px;justify-content:space-between;margin-top:10px}
 .hint-mini{color:var(--sub);font-size:12px;flex:1}
 .hint-mini.marked{color:var(--peach)}
-.submit-hint{display:flex;align-items:center;gap:3px}
 kbd{display:inline-grid;place-items:center;min-width:21px;height:21px;padding:0 4px;background:#24242c;box-shadow:inset 0 -1px 0 var(--line);border:1px solid var(--line);border-radius:5px;font:12px var(--mono);color:#b2b1be}
 #btnAddNote{height:35px;font-size:13px;gap:5px}
 #btnAddNote .icon{width:16px;height:16px}
@@ -281,7 +296,7 @@ dialog::backdrop{background:rgba(3,3,8,.62)}
 @media(max-width:374px){
   .brand-mark{width:24px}h1{font-size:15px}#btnSaveFolder .icon{display:none}
   .draw-bar button{width:27px}.draw-bar .color-dot{width:24px}.tool-divider{margin:0 2px}
-  .hint-mini{font-size:11px}.submit-hint{display:none}.note-card{padding-inline:9px}
+  .hint-mini{font-size:11px}.note-card{padding-inline:9px}
 }
 @media (prefers-reduced-motion:reduce){*,*:before,*:after{transition:none!important}}
 
@@ -396,6 +411,74 @@ button.lib-visual,button.lib-visual:hover:not(:disabled){position:relative;isola
 .archive-meta i.resolved{color:var(--green)}
 @media(max-width:1130px){.lib-cards{grid-template-columns:repeat(2,minmax(0,1fr))}.shelf-head{gap:12px}.lib-find input{width:160px}#btnHome{padding:0 7px}}
 
+/* Player controls and sidebar panels share the existing stage geometry. */
+#btnSearch[aria-expanded=true],.side-header button,.side-tools button{color:var(--lav);background:#322b42}
+.side-header button,.side-tools button{padding:0 9px;height:29px;font-size:12px}
+.side-panel{display:flex;flex-direction:column;min-height:0;flex:1}
+.side-tools{display:flex;align-items:center;gap:8px;padding:0 var(--sidepad) 12px}
+.side-tools input,.side-tools select{width:100%;min-width:0;padding:0 10px;height:33px;background:#121217;border:1px solid var(--edge);border-radius:8px;font-size:13px;outline-color:var(--lav)}
+.side-tools select{appearance:auto}
+#compareSource{margin:0 var(--sidepad) 9px;font-size:12px;color:var(--lav2);overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.panel-hint{padding:16px 6px;font-size:13px;line-height:1.75;color:var(--sub)}
+.cue-row,.reference-jump{display:flex;width:100%;align-items:baseline;justify-content:flex-start;white-space:normal;height:auto;
+  gap:10px;font-size:14px;text-align:left;overflow-wrap:anywhere;padding:10px 9px}
+.cue-row{border-bottom:1px solid var(--line);border-radius:7px;content-visibility:auto;contain-intrinsic-size:auto 46px}
+.cue-row time,.reference-jump time{color:var(--lav);font:12px var(--mono);flex:none}
+.cue-row.current,.cue-row.current:hover,.reference-card.current{background:#373045;color:var(--text)}
+.cue-row.current time{color:var(--peach)}
+.reference-card{background:#22222b;margin-bottom:12px;border:1px solid var(--line);padding:3px;border-radius:12px}
+.reference-card.current{border-color:#a28bd8}
+.reference-jump{flex-direction:column;gap:6px;align-items:stretch;color:var(--text)}
+.reference-jump span{font-size:12px;color:var(--sub)}
+.reference-jump img{object-fit:contain;display:block;width:100%;aspect-ratio:16/9;max-height:170px;background:var(--bg);border-radius:6px;color:var(--sub);font-size:12px}
+.reference-check,.resume-toggle{display:flex;align-items:center;gap:6px;cursor:pointer;color:var(--soft);font-size:12px;white-space:nowrap}
+.reference-check{margin:6px 10px 10px}
+.reference-check:has(:checked){color:var(--green)}
+.reference-check input,.resume-toggle input{accent-color:var(--green);margin:0}
+.resume-toggle input{appearance:none;border-radius:9px;background:#484853;width:25px;height:15px;position:relative;cursor:pointer}
+.resume-toggle input:checked{background:var(--green)}
+.resume-toggle input:before{content:"";position:absolute;top:3px;left:3px;border-radius:50%;width:9px;height:9px;background:var(--text)}
+.resume-toggle input:checked:before{left:13px;background:#11342a}
+.composer-meta,.composer-foot{gap:6px}
+.at-time{gap:4px}
+.at-time .icon{width:15px}
+.composer-tc{font-size:13px}
+.range-buttons{display:flex;gap:2px}
+.range-buttons button,#clearRange{padding:0;width:24px;height:25px;color:var(--lav);background:#312c40;font:600 12px var(--mono);border-radius:6px}
+.range-buttons button[aria-pressed=true]{color:var(--green);background:#253a35}
+#rangeChip,#editBar{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;color:var(--green);background:#22342f;border-radius:7px;padding:3px 5px 3px 10px;font:12px var(--mono)}
+#editBar{color:var(--lav2);background:#342b47;font:13px var(--ui)}
+#clearRange,#cancelEdit{height:24px;background:transparent;color:inherit}
+#clearRange{font-size:17px}
+#cancelEdit{font-size:12px;padding:0 5px}
+#btnAddNote{padding-inline:10px}
+.category{min-width:0}
+.category select{width:100%;min-width:0;padding-left:9px;padding-right:25px}
+#kindSelect.suggested{color:var(--green)}
+.hint-mini{white-space:nowrap}
+.note-card.ranged .note-top{flex-wrap:wrap}
+.note-card.ranged .kind-tag{order:5;flex-basis:100%;margin:2px 0 0}
+.note-top .edit:hover{color:var(--lav)}
+.note-text{cursor:text}
+.volume{position:relative}
+.volume-bar{display:none;align-items:center;gap:6px;position:absolute;bottom:100%;left:50%;transform:translateX(-50%);padding:9px 12px;background:#302d3b;border-radius:9px;box-shadow:0 5px 18px #0005;z-index:4}
+.volume:hover .volume-bar,.volume:focus-within .volume-bar{display:flex}
+.volume-bar input{width:94px;accent-color:var(--lav);margin:0;cursor:pointer}
+.volume-bar output{font:11px var(--mono);color:var(--soft);width:34px;text-align:right}
+#btnMute[aria-pressed=true]{color:var(--peach)}
+#btnMute[aria-pressed=true] .audible,#btnMute[aria-pressed=false] .silent{display:none}
+.caption-strip{min-height:50px}
+#shortcuts{width:min(760px,94vw);max-height:92vh;overflow:auto}
+.key-grid{display:grid;grid-template-columns:1fr 1fr;gap:28px}
+.key-row{min-height:36px}
+#undoToast{display:flex;align-items:center;gap:14px;top:auto;bottom:24px;pointer-events:auto;opacity:1;transform:translateX(-50%);padding:6px 8px 6px 14px}
+#undoDelete{height:28px;color:var(--lav);background:#423757}
+@media(max-width:1120px){#btnShortcuts{display:none}.view-options{gap:0}.shell .topbar{gap:12px}}
+@media(max-width:1040px){.at-time .icon{display:none}.composer-meta{gap:4px}.composer-foot{gap:4px}.hint-mini{font-size:11px}#btnAddNote{padding:0 8px}}
+@media(max-height:755px){.caption-strip{min-height:44px;padding:2px 0}.subtitle-bar{font-size:14px}.key-row{min-height:34px}}
+@media(max-width:800px),(max-height:485px){.side-panel:not(#notePanel) .notes-list{min-height:180px}.key-grid{grid-template-columns:1fr;gap:0}}
+@media(max-width:620px){.shell .brand,.at-time .icon,#btnAddNote .icon{display:none}.shell .topbar{gap:6px}.controls-row{grid-template-columns:auto 1fr auto}.transport{justify-content:center}.composer-meta{flex-wrap:wrap}}
+
 /* Inactive Mac windows may suspend CSS animations across document switches. */
 button,.toast,.note-card,.empty-drop .film-art{transition:none}
 </style>
@@ -423,15 +506,19 @@ button,.toast,.note-card,.empty-drop .film-art{transition:none}
       <div class="file-actions">
         <button id="btnOpenVideo" title="选择视频" aria-label="选择视频"><svg class="icon i-folder" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 17.5V6a2 2 0 0 1 2-2h4l3 3h7q2 0 2 2v1M3 18l2-6q.35-1 1.5-1H21a1 1 0 0 1 1 1.3l-2 6.4Q19.6 20 18 20H5q-2 0-2-2Z"/></svg><span>选择视频</span></button>
         <button id="btnOpenSrt" title="挂载 SRT / VTT 字幕" aria-label="挂载字幕"><svg class="icon i-cc" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4.5h14q3 0 3 3v9q0 3-3 3H5q-3 0-3-3v-9q0-3 3-3ZM10 10a2.5 3 0 1 0 0 4m8-4a2.5 3 0 1 0 0 4"/></svg><span id="ccText">挂载字幕</span></button>
+        <button id="btnSearch" class="icon-btn" title="字幕稿检索  C / ⌘F" aria-expanded="false" aria-controls="cuePanel" aria-label="字幕稿检索"><svg class="icon i-search" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="10" r="6.7"/><path d="m15 15 6 6"/></svg></button>
       </div>
 
 
       <div class="top-actions">
         <button id="saveState" title="批注保存在视频旁边的 .review 文件夹"></button>
-        <button id="btnSaveFolder" class="primary" title="保存并在访达中显示审片文件夹" aria-label="保存给 AI 读取" disabled><svg class="icon i-save" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2v12M7 9l5 5 5-5M3 14v4q0 3 3 3h12q3 0 3-3v-4"/></svg><span>保存给 AI<span class="more-copy"> 读取</span></span></button>
+        <button id="btnSaveFolder" class="primary" title="立即保存审片记录  ⌘S" aria-label="保存审片记录" disabled><svg class="icon i-save" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2v12M7 9l5 5 5-5M3 14v4q0 3 3 3h12q3 0 3-3v-4"/></svg><span>保存<span class="more-copy">记录</span></span></button>
         <div class="menu-anchor">
           <button class="icon-btn" id="btnMore" aria-label="更多操作" aria-controls="moreActions" aria-expanded="false" title="更多操作"><svg class="icon i-more" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h.15m6.8 0h.15m6.8 0h.15"/></svg></button>
           <div class="action-menu" id="moreActions" hidden>
+            <button id="btnReveal" disabled>在访达中显示审片文件夹<span class="spacer"></span><kbd>⌘⇧R</kbd></button>
+            <button id="btnCompare" disabled>对照旧版批注核片…</button>
+            <hr>
             <button id="btnCopyAI" title="复制审片意见" disabled><svg class="icon i-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 8h9q2 0 2 2v9q0 2-2 2h-9q-2 0-2-2v-9q0-2 2-2ZM4 16q-1 0-1-2V5q0-2 2-2h9q2 0 2 1"/></svg>复制给 AI</button>
             <button id="btnDownloadJson" title="导出含截图、JSON 和 Markdown 的审片副本" disabled><svg class="icon i-download" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2.5H6a2 2 0 0 0-2 2v15a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-11ZM14 3v6h5M12 10v7m-3-3 3 3 3-3"/></svg>导出审片副本</button>
             <hr>
@@ -525,9 +612,11 @@ button,.toast,.note-card,.empty-drop .film-art{transition:none}
             <div class="subtitle-bar muted" id="subtitleBar">未挂载字幕</div>
             <button id="nextCue" aria-label="下一句字幕" title="下一句字幕" disabled><svg class="icon i-right" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9.5 5 7 7-7 7"/></svg></button>
           </div>
-          <div id="timelineWrap" class="timeline-wrap" title="点击或拖动跳转，色块对应口播字幕">
+          <div id="timelineWrap" class="timeline-wrap" aria-label="点击或拖动跳转，色块对应口播字幕">
+            <div id="timelineTip" hidden><b></b><span></span></div>
             <div class="timeline-track" id="timelineTrack">
               <canvas id="timelineMap" width="1" height="1" aria-hidden="true"></canvas>
+              <div id="rangeBand" hidden></div>
               <div class="rail"></div>
               <div class="timeline-fill" id="timelineFill"></div>
               <div class="timeline-head" id="timelineHead"></div>
@@ -544,11 +633,22 @@ button,.toast,.note-card,.empty-drop .film-art{transition:none}
               <button id="btnNextF" disabled aria-label="下一帧" title="下一帧  →"><svg class="icon i-next" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 4v16M5 5l10 7-10 7Z"/></svg></button>
             </div>
             <div class="view-options">
+              <div class="volume">
+                <button id="btnMute" class="icon-btn" title="静音  M" aria-label="静音" aria-pressed="false">
+                  <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M3 9h4l5-4v14l-5-4H3Z"/><path class="audible" d="M16 8a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14"/><path class="silent" d="m16 9 6 6m0-6-6 6"/>
+                  </svg>
+                </button>
+                <label class="volume-bar"><input id="volumeSlider" aria-label="播放音量" type="range" min="0" max="100" value="100"><output id="volumeText" for="volumeSlider">100%</output></label>
+              </div>
               <div class="selector speed"><select id="speedSelect" title="播放倍速" aria-label="播放倍速">
               <option value="0.5">0.5×</option>
               <option value="1" selected>1.0×</option>
+              <option value="1.25">1.25×</option>
               <option value="1.5">1.5×</option>
               <option value="2">2.0×</option>
+              <option value="2.5">2.5×</option>
+              <option value="3">3.0×</option>
             </select><svg class="icon i-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></div>
               <button id="btnShortcuts" class="icon-btn" title="快捷键  ?" aria-label="快捷键"><svg class="icon i-keyboard" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h18q2 0 2 2v10q0 2-2 2H3q-2 0-2-2V7q0-2 2-2ZM5 9h.1m3.4 0h.1m3.4 0h.1m3.4 0h.1m3.4 0h.1M5 12.3h.1m3.4 0h.1m3.4 0h.1m3.4 0h.1m3.4 0h.1M8.5 15.6h7"/></svg></button>
               <button id="btnExpand" class="icon-btn" title="全屏  F" aria-label="全屏"><svg class="icon i-expand" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 3H4a1 1 0 0 0-1 1v5m12-6h5a1 1 0 0 1 1 1v5M3 15v5a1 1 0 0 0 1 1h5m12-6v5a1 1 0 0 1-1 1h-5"/></svg><svg class="icon i-contract" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 9h6V3m12 6h-6V3M3 15h6v6m12-6h-6v6"/></svg></button>
@@ -558,9 +658,35 @@ button,.toast,.note-card,.empty-drop .film-art{transition:none}
       </section>
 
       <aside class="sidebar" aria-label="审片意见">
-        <div class="side-header">
+        <section class="side-panel" id="cuePanel" aria-label="字幕稿检索" hidden>
+          <div class="side-header">
+            <h2 class="side-title">字幕稿检索</h2><span id="cueCount" class="badge-count"></span>
+            <button class="back-notes">返回批注</button>
+          </div>
+          <div class="side-tools"><input type="search" id="cueSearch" placeholder="搜索口播内容" aria-label="搜索口播内容" autocomplete="off" spellcheck="false"></div>
+          <div class="notes-list" id="cueList"></div>
+        </section>
+        <section class="side-panel" id="comparePanel" aria-label="旧版核对" hidden>
+          <div class="side-header">
+            <h2 class="side-title">旧版核对</h2><span id="verifiedCount" class="badge-count"></span>
+            <button class="back-notes">返回批注</button>
+          </div>
+          <div class="side-tools">
+            <select id="compareSelect" aria-label="从本机历史记录选择旧版"><option value="">选择历史记录…</option></select>
+            <button id="pickReference" title="选择旧版 .review 文件夹">选文件夹</button>
+          </div>
+          <div id="compareSource" hidden></div>
+          <div class="notes-list" id="compareList"></div>
+        </section>
+        <section class="side-panel" id="notePanel">
+        <div class="side-header notes-heading">
           <h2 class="side-title">审片意见<span id="totalCount">0</span></h2>
           <span class="badge-count" id="noteCount"></span>
+          <button id="btnCompleteAll" type="button" disabled>
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12l5 5L17 7m-6 9 2 2L23 8"/></svg>
+            <span>一键完成</span>
+          </button>
+          <button id="btnCompareTab" hidden>旧版核对</button>
         </div>
         <div class="filter-tabs" role="group" aria-label="筛选批注">
           <button data-filter="all" class="active-tool" aria-pressed="true">全部</button>
@@ -595,9 +721,13 @@ button,.toast,.note-card,.empty-drop .film-art{transition:none}
             <div id="emptyGuide">在画面上圈选位置，或直接写下意见</div>
           </div>
         </div>
-        <section class="composer" aria-label="新建批注">
+        </section>
+        <section class="composer" aria-label="批注编辑器">
+          <div id="editBar" hidden><strong id="editTitle"></strong><button id="cancelEdit">取消编辑 <kbd>Esc</kbd></button></div>
+          <div id="rangeChip" hidden><span id="rangeText"></span><button id="clearRange" aria-label="清除区间" title="清除区间">×</button></div>
           <div class="composer-meta">
             <span class="at-time"><svg class="icon i-time" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 7v5l3.5 2"/></svg><span id="composerTc" class="composer-tc">00:00.00</span></span>
+            <div class="range-buttons" role="group" aria-label="标记区间"><button id="markIn" title="标记入点  I" aria-label="标记入点">I</button><button id="markOut" title="标记出点  O" aria-label="标记出点">O</button></div>
             <div class="selector category"><select id="kindSelect" aria-label="修改分类" title="修改分类">
               <option value="修改文字/字幕">修改文字/字幕</option>
               <option value="隐私打码">隐私打码</option>
@@ -613,8 +743,8 @@ button,.toast,.note-card,.empty-drop .film-art{transition:none}
             <textarea id="noteInput" aria-label="修改意见" placeholder="写下这一帧的修改意见…"></textarea>
             <div class="composer-foot">
               <span id="drawCountHint" class="hint-mini" title="在画面上按住鼠标拖动即可标注">画面无标注</span>
-              <span class="submit-hint"><kbd id="shortcutKey">⌘</kbd><kbd>↵</kbd></span>
-              <button id="btnAddNote" class="primary" disabled><svg class="icon i-plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg>添加批注</button>
+              <label class="resume-toggle" title="播放中开始批注，提交后自动按当前倍速续播"><input type="checkbox" role="switch" id="resumeAfterNote" checked>提交续播</label>
+              <button id="btnAddNote" class="primary" aria-keyshortcuts="Enter" title="回车提交，⌘ / Ctrl + 回车提交并播放" disabled><svg class="icon i-plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg><span id="submitText">添加批注</span></button>
             </div>
           </div>
         </section>
@@ -624,15 +754,35 @@ button,.toast,.note-card,.empty-drop .film-art{transition:none}
 
   <dialog id="shortcuts" aria-labelledby="keyHeader">
     <div class="dialog-top"><h2 id="keyHeader">快捷键</h2><form method="dialog"><button aria-label="关闭快捷键" class="icon-btn"><svg class="icon i-close" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button></form></div>
-    <div class="key-row">播放或暂停<span><kbd>空格</kbd></span></div>
-    <div class="key-row">前后逐帧<span><kbd>←</kbd><kbd>→</kbd></span></div>
-    <div class="key-row">前后跳转一秒<span><kbd>Shift</kbd> + <kbd>←</kbd><kbd>→</kbd></span></div>
-    <div class="key-row">方框、箭头、圆圈、画笔<span><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd><kbd>4</kbd></span></div>
-    <div class="key-row">撤回上一笔<span><kbd class="cmd">⌘</kbd> + <kbd>Z</kbd></span></div>
-    <div class="key-row">提交批注<span><kbd class="cmd">⌘</kbd> + <kbd>Enter</kbd></span></div>
-    <div class="key-row">切换全屏<span><kbd>F</kbd></span></div>
+    <div class="key-grid">
+      <div>
+        <div class="key-row">播放或暂停<span><kbd>空格</kbd></span></div>
+        <div class="key-row">退 3 秒 / 暂停 / 播放加速<span><kbd>J</kbd><kbd>K</kbd><kbd>L</kbd></span></div>
+        <div class="key-row">逐档减速或加速<span><kbd>[</kbd><kbd>]</kbd></span></div>
+        <div class="key-row">静音或恢复<span><kbd>M</kbd></span></div>
+        <div class="key-row">前后逐帧<span><kbd>←</kbd><kbd>→</kbd></span></div>
+        <div class="key-row">前后跳一秒<span><kbd>Shift</kbd><kbd>←</kbd><kbd>→</kbd></span></div>
+        <div class="key-row">上一句或下一句字幕<span><kbd>↑</kbd><kbd>↓</kbd></span></div>
+        <div class="key-row">上一条或下一条批注<span><kbd>⌥</kbd><kbd>↑</kbd><kbd>↓</kbd></span></div>
+        <div class="key-row">字幕稿检索<span><kbd>C</kbd> / <kbd>⌘F</kbd></span></div>
+        <div class="key-row">切换全屏<span><kbd>F</kbd></span></div>
+      </div>
+      <div>
+        <div class="key-row">锁帧写批注<span><kbd>N</kbd></span></div>
+        <div class="key-row">标记入点、出点<span><kbd>I</kbd><kbd>O</kbd></span></div>
+        <div class="key-row">方框、箭头、圆圈、画笔<span><kbd>1</kbd>–<kbd>4</kbd></span></div>
+        <div class="key-row">撤回画笔或撤销删除<span><kbd>⌘Z</kbd></span></div>
+        <div class="key-row">提交 / 换行<span><kbd>Enter</kbd> / <kbd>⇧ Enter</kbd></span></div>
+        <div class="key-row">提交并播放<span><kbd>⌘ / Ctrl</kbd><kbd>Enter</kbd></span></div>
+        <div class="key-row">退出输入或取消编辑<span><kbd>Esc</kbd></span></div>
+        <div class="key-row">立即保存<span><kbd>⌘S</kbd></span></div>
+        <div class="key-row">在访达中显示文件夹<span><kbd>⌘⇧R</kbd></span></div>
+        <div class="key-row">关闭视频或隐藏窗口<span><kbd>⌘W</kbd></span></div>
+      </div>
+    </div>
   </dialog>
   <div class="drop-overlay" id="dropOverlay">松开以载入视频或字幕</div>
   <div class="toast" id="toast" role="status"></div>
+  <div class="toast" id="undoToast" role="status" hidden><span></span><button id="undoDelete">撤销</button></div>
 
   <script>/*REVIEW_SCRIPT*/</script></body></html>

@@ -235,11 +235,12 @@
     label.append(span("spacer"),el("small","",notes.length+" 条 · "+row.pending+" 条待改"));
     const list=el("div","archive-list");aside.append(label,list);
     for(const n of notes){
+      const labelTime=n.endTime ? n.time+" → "+n.endTime : n.time;
       const sel=button("",null,async()=>{
         for(const other of list.children) other.classList.toggle("chosen",sel===other);
         sel.scrollIntoView({block:"nearest"});
         const serial=++pictureSerial;
-        foot.replaceChildren(span("mono",n.time),span("quote",n.caption || n.kind),span("spacer"),span("","←  → 切换批注"));
+        foot.replaceChildren(span("mono",labelTime),span("quote",n.caption || n.kind),span("spacer"),span("","←  → 切换批注"));
         frame.replaceChildren(span("",n.shot?"正在读取截图…":"这条批注没有保存截图"));
         if(!n.shot)return;
         const timer=setTimeout(()=>{
@@ -250,9 +251,9 @@
         if(serial!==pictureSerial)return;
         if(!src){frame.textContent="截图文件不可用，批注文字已保留";return}
         const img=el("img");img.src=src;img.alt="第 "+n.id+" 条批注截图";frame.replaceChildren(img);
-      },"archive-item","查看 "+n.time+" 批注");
+      },"archive-item","查看 "+labelTime+" 批注");
       const meta=el("div","archive-meta");
-      meta.append(el("b","",n.time),span("",n.kind),span("spacer"),el("i",n.status==="done"?"resolved":"",n.status==="done"?"已完成":"待改"));
+      meta.append(el("b","",labelTime),span("",n.kind),span("spacer"),el("i",n.status==="done"?"resolved":"",n.status==="done"?"已完成":"待改"));
       sel.append(meta,el("p","",n.text||"见截图标注"));
       if(n.caption) sel.append(el("div","note-quote",n.caption));
       list.append(sel);

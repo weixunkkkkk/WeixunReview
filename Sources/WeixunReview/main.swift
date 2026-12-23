@@ -51,6 +51,8 @@ final class DropWebView: WKWebView {
     var web:DropWebView!
     let film=Movie()
     var store:ReviewStore?
+    var reference:ReviewReference?
+    lazy var resumeAfterNote = isTesting ? true : (defaults.object(forKey:"resumeAfterNote") as? Bool ?? true)
     var currentID:UUID?
     lazy var library:ReviewLibrary = {
         let fm=FileManager.default
@@ -145,19 +147,27 @@ final class DropWebView: WKWebView {
         scriptReady=false
         pending=[store?.movie,srtURL].compactMap{$0}
         rememberTime()
-        project="";store=nil;currentID=nil;film.unload()
+        project="";store=nil;currentID=nil;reference=nil;film.unload()
         mount()
     }
     func application(_ application:NSApplication,open urls:[URL]){
         accept(urls)
     }
     func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows flag:Bool)->Bool {
+        guard !isTesting else{return false}
+        if window?.isMiniaturized==true {window.deminiaturize(nil)}
         window?.makeKeyAndOrderFront(nil)
         return true
     }
     func windowDidEnterFullScreen(_ notification:Notification){ web.evaluateJavaScript("fullScreenState(true)") }
     func windowDidExitFullScreen(_ notification:Notification){ web.evaluateJavaScript("fullScreenState(false)") }
-    func windowShouldClose(_ sender:NSWindow)->Bool { NSApp.terminate(nil);return false }
+    func windowShouldClose(_ sender:NSWindow)->Bool {
+        guard !switching,!exiting else{return false}
+        if store != nil { goHome() }
+        else { sender.orderOut(nil) }
+        return false
+    }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication)->Bool {false}
     func applicationShouldTerminate(_ sender:NSApplication)->NSApplication.TerminateReply {
         guard scriptReady, store != nil else {return .terminateNow}
         if switching || exiting {return .terminateCancel}
@@ -202,14 +212,6 @@ final class DropWebView: WKWebView {
     func flushPage() async throws {
         if !scriptReady {return}
         _=try await js("window.lockReview(true);return await window.finishEditing()")
-        if let id=currentID {
-            let lib=library,t=film.time
-            try await fileTask {
-                var item=try lib.item(id)
-                item.time=t
-                try lib.put(item)
-            }
-        }
     }
     func unlock(){
         web.evaluateJavaScript("""
@@ -319,7 +321,7 @@ final class DropWebView: WKWebView {
             rememberTime()
             guard let url else {
                 film.unload()
-                project="";store=nil;srtURL=nil;currentID=nil
+                project="";store=nil;srtURL=nil;currentID=nil;reference=nil
                 _=try await js("return window.loadProject(null)")
                 if !isTesting {defaults.removeObject(forKey:"lastMovie");defaults.removeObject(forKey:"reviewCueCount")}
                 await showHistory()
@@ -335,7 +337,8 @@ final class DropWebView: WKWebView {
             }
             let newStore=ReviewStore(movie:url,fps:info.fps,linked:record)
             let session=try await fileTask{try newStore.load()}
-            if let record,(!record.notes.isEmpty || record.hasDraft),!FileManager.default.fileExists(atPath:record.folder.appendingPathComponent("notes.json").path) {
+            if let record, (!record.notes.isEmpty && !FileManager.default.fileExists(atPath:record.folder.appendingPathComponent("notes.json").path))
+                || (record.hasDraft && !FileManager.default.fileExists(atPath:record.folder.appendingPathComponent(".weixun-state.json").path)) {
                 throw Issue("原批注文件夹暂时不可用，请在首页查看保留的记录")
             }
             let matching=supportedCaptions.map{url.deletingPathExtension().appendingPathExtension($0)}
@@ -356,10 +359,12 @@ final class DropWebView: WKWebView {
             currentID=entry.id
             project=UUID().uuidString
             store=newStore
+            reference=nil
             srtURL=srt.isEmpty ? nil:chosen
             film.load(info,start:start)
             let payload:[String:Any]=["id":project,"name":url.lastPathComponent,"meta":info.summary,"duration":info.duration,"fps":info.fps,
-                "ratio":Double(info.width)/Double(info.height),"srt":srt,"session":session,"position":start]
+                "ratio":Double(info.width)/Double(info.height),"srt":srt,"session":session,"position":start,
+                "resumeAfterNote":resumeAfterNote,"volume":film.player.volume,"muted":film.player.isMuted]
             _=try await js("return window.loadProject(payload)",args:["payload":payload])
             preparePoster(saved,compatibility:info.compatibility)
             addRecent(url);rememberCaption()
@@ -420,20 +425,44 @@ extension ReviewApp {
             }
             done(true)
         case "pause":done(film.pause())
+        case "resumeAfterNote":
+            guard let enabled=body["enabled"] as? Bool else {replyHandler(nil,"无效的续播设置");return}
+            resumeAfterNote=enabled
+            if !isTesting {defaults.set(enabled,forKey:"resumeAfterNote")}
+            done(true)
+        case "audio":
+            guard let volume=body["volume"] as? Double, (0...1).contains(volume), let muted=body["muted"] as? Bool else {
+                replyHandler(nil,"无效音量");return
+            }
+            film.setAudio(volume:Float(volume),muted:isTesting || muted)
+            done(film.player.isMuted)
         case "play","speed":
-            if let r=body["rate"] as? Double, [0.5,1.0,1.5,2.0].contains(r),op=="play" || film.playing {film.play(Float(r))}
+            guard let r=body["rate"] as? Double, [0.5,1.0,1.25,1.5,2.0,2.5,3.0].contains(r) else {
+                replyHandler(nil,"无效播放倍速");return
+            }
+            if op=="play" || film.playing {film.play(Float(r))}
             done(true)
         case "seek":
             film.seek(to:body["time"] as? Double ?? 0, preview: body["preview"] as? Bool ?? false){ t in done(t) }
+        case "compareList","compareOpen","compareImage":
+            handleComparison(op,body:body,store:store,done:done,fail:fail)
+        case "saveDraft":
+            guard let raw=body["raw"] as? String else{replyHandler(nil,"草稿数据不完整");return}
+            Task {
+                do { try await fileTask{try store.saveDraftOnly(raw)};done(true) }
+                catch {fail(error)}
+            }
         case "save":
             guard let raw=body["raw"] as? String else{replyHandler(nil,"批注数据不完整");return}
+            let refresh=Set(body["refreshShots"] as? [Int] ?? [])
+            let archive=library, current=currentID, compatibility=film.alternate != nil, time=film.time
             Task {
                 do {
-                    let archive=library, current=currentID, compatibility=film.alternate != nil
                     let result=try await fileTask {
-                        let receipt=try store.save(raw,compatibility:compatibility)
+                        let receipt=try store.save(raw,compatibility:compatibility,refreshShots:refresh)
                         if let current {
                             var item=try archive.item(current)
+                            item.time=time
                             try item.update(raw,readyShots:receipt.ids)
                             try archive.put(item)
                         }
@@ -492,7 +521,14 @@ extension ReviewApp {
     }
     @objc func chooseMovie(){pick(captions:false)}
     @objc func chooseSRT(){pick(captions:true)}
-    @objc func revealNotes(){web.evaluateJavaScript("document.getElementById('btnSaveFolder').click()")}
+    @objc func saveNotes(){web.evaluateJavaScript("document.getElementById('btnSaveFolder').click()")}
+    @objc func revealNotes(){web.evaluateJavaScript("document.getElementById('btnReveal').click()")}
+    @objc func findCaption(){web.evaluateJavaScript("window.findCaption?.()")}
+    @objc func undoReview(){
+        web.evaluateJavaScript("window.undoReview?.()"){handled,_ in
+            if handled as? Bool != true {NSApp.sendAction(NSSelectorFromString("undo:"),to:nil,from:nil)}
+        }
+    }
     @objc func showKeys(){web.evaluateJavaScript("document.getElementById('btnKeys').click()")}
     @objc func recentClick(_ sender:NSMenuItem){
         if let url=sender.representedObject as? URL {accept([url])}
@@ -526,13 +562,18 @@ extension ReviewApp {
         f.addItem(withTitle:"挂载字幕…",action:#selector(chooseSRT),keyEquivalent:"O").target=self
         f.addItem(withTitle:"最近审片",action:nil,keyEquivalent:"").submenu=recentMenu
         refreshHistory()
-        f.addItem(withTitle:"保存并显示审片文件",action:#selector(revealNotes),keyEquivalent:"s").target=self
+        f.addItem(withTitle:"保存审片记录",action:#selector(saveNotes),keyEquivalent:"s").target=self
+        let reveal=f.addItem(withTitle:"在访达中显示审片文件夹",action:#selector(revealNotes),keyEquivalent:"r")
+        reveal.target=self
+        reveal.keyEquivalentModifierMask=[.command,.shift]
         f.addItem(.separator())
         f.addItem(withTitle:"关闭窗口",action:#selector(NSWindow.performClose(_:)),keyEquivalent:"w")
         let e=group("编辑")
-        for (name,action,key) in [("撤销","undo:","z"),("重做","redo:","Z"),("剪切","cut:","x"),("复制","copy:","c"),("粘贴","paste:","v"),("全选","selectAll:","a")] {
+        e.addItem(withTitle:"撤销",action:#selector(undoReview),keyEquivalent:"z").target=self
+        for (name,action,key) in [("重做","redo:","Z"),("剪切","cut:","x"),("复制","copy:","c"),("粘贴","paste:","v"),("全选","selectAll:","a")] {
             e.addItem(withTitle:name,action:NSSelectorFromString(action),keyEquivalent:key)
         }
+        e.addItem(withTitle:"字幕稿检索",action:#selector(findCaption),keyEquivalent:"f").target=self
         let v=group("窗口")
         v.addItem(withTitle:"最小化",action:#selector(NSWindow.performMiniaturize(_:)),keyEquivalent:"m")
         v.addItem(withTitle:"切换全屏",action:#selector(NSWindow.toggleFullScreen(_:)),keyEquivalent:"f").keyEquivalentModifierMask=[.control,.command]

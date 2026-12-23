@@ -14,6 +14,49 @@ func readPreview<T>(_ f:@escaping () throws -> T) async throws -> T {
     }
 }
 extension ReviewApp {
+    // Only accept IDs in the local index or a folder returned by NSOpenPanel.
+    // No import, history writes or media switches are needed for comparison.
+    func handleComparison(_ op:String,body:[String:Any],store:ReviewStore,
+                          done:@escaping(Any)->Void,fail:@escaping(Error)->Void) {
+        let lib=library, current=currentID
+        Task {
+            do {
+                switch op {
+                case "compareList":
+                    let rows=try await fileTask {
+                        try lib.items().filter{$0.id != current && !$0.notes.isEmpty}.map{$0.payload()}
+                    }
+                    done(rows)
+                case "compareOpen":
+                    let folder:URL
+                    if let raw=body["id"] as? String,let id=UUID(uuidString:raw),id != current {
+                        folder=try await fileTask{try lib.item(id).folder}
+                    } else if body["pick"] as? Bool == true, !isTesting {
+                        let panel=NSOpenPanel()
+                        panel.canChooseFiles=false
+                        panel.canChooseDirectories=true
+                        panel.message="选择旧版 .review 文件夹，只读取已提交的批注和截图"
+                        panel.prompt="对照核片"
+                        guard await panel.beginSheetModal(for:window) == .OK,let url=panel.url else {done(false);return}
+                        folder=url
+                    } else {throw Issue("请选择旧版审片记录")}
+                    let (source,text)=try await readPreview {
+                        let source=try store.reference(at:folder)
+                        return (source,String(decoding:try JSONEncoder().encode(source.notes),as:UTF8.self))
+                    }
+                    guard self.store === store else {throw Issue("视频已经切换")}
+                    reference=source
+                    done(["key":source.key,"name":source.name,"notes":text])
+                default:
+                    guard let source=reference,source.key==body["key"] as? String,let id=body["id"] as? Int else {
+                        throw Issue("旧版记录已经切换")
+                    }
+                    done(try await readPreview{try source.preview(id:id)})
+                }
+            } catch {fail(error)}
+        }
+    }
+
     func preparePoster(_ item:HistoryItem, compatibility:Bool=false) {
         let root=library.root
         Task { [weak self] in

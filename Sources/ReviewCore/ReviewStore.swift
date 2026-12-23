@@ -2,6 +2,7 @@ import Foundation
 import AVFoundation
 import ImageIO
 import UniformTypeIdentifiers
+import CryptoKit
 
 public struct Issue: LocalizedError {
     public let errorDescription: String?
@@ -22,6 +23,9 @@ struct Note: Codable {
     var seconds: Double
     var frame: Int
     var time, kind, text, status: String
+    var endSeconds: Double?
+    var endFrame: Int?
+    var endTime: String?
     var mark: Mark
     var transcript: Transcript?
     var shapes: [Shape]?
@@ -32,11 +36,21 @@ struct Draft: Codable {
     var text, kind: String
     var seconds: Double
     var shapes: [Shape]
+    var inPoint, outPoint: Double?
+    var kindLocked: Bool?
+    var editingId: Int?
+}
+// The draft bridge never needs to ship the committed notes or their strokes.
+private struct DraftUpdate: Decodable {
+    var draft, editDraft: Draft?
+    var verified: [String:[Int]]?
 }
 struct Session: Codable {
     var notes = [Note]()
     var nextId = 1
     var draft: Draft?
+    var editDraft: Draft?
+    var verified: [String:[Int]]?
 }
 struct Document: Codable {
     var schemaVersion = 1
@@ -47,12 +61,27 @@ struct Document: Codable {
 }
 private struct Details: Codable {
     var nextId: Int
-    var draft: Draft?
+    var draft, editDraft: Draft?
+    var verified: [String:[Int]]?
     var shapes: [Int:[Shape]]
+    var pendingShots: [Int]?
 }
 public struct Saved {
     public let ids: [Int]
     public let missing: [Int]
+}
+/// Read-only projection. The source movie and the old private drafts are never opened.
+public struct ReviewReference {
+    public let name:String
+    public let key:String
+    public let notes:[CardNote]
+    fileprivate let source:ReviewStore
+
+    public func preview(id:Int) throws -> String {
+        guard notes.contains(where:{$0.id==id && $0.shot}) else {throw Issue("无对应截图")}
+        let bytes=try source.thumbnailBytes(id:id,maxSize:540)
+        return "data:image/jpeg;base64," + bytes.base64EncodedString()
+    }
 }
 private let files = FileManager.default
 
@@ -67,6 +96,7 @@ public final class ReviewStore {
     private var details: URL { folder.appendingPathComponent(".weixun-state.json") }
     private var shots: URL { folder.appendingPathComponent("shots", isDirectory:true) }
     private var original: [URL:Data] = [:]
+    private var state = Details(nextId:1,shapes:[:])
     private var loaded = false
     private let encoder: JSONEncoder = {
         let e = JSONEncoder()
@@ -99,6 +129,12 @@ public final class ReviewStore {
             Set(s.notes.map(\.id)).count == s.notes.count else {
             throw Issue("批注编号、时间或截图路径异常，已保留原文件")
         }
+        for n in s.notes where n.endSeconds != nil || n.endFrame != nil || n.endTime != nil {
+            guard let end=n.endSeconds, end>n.seconds, end<1e8,
+                  let frame=n.endFrame, frame>n.frame, let label=n.endTime, !label.isEmpty else {
+                throw Issue("区间出点必须晚于入点，且包含时间、帧号和时间码")
+            }
+        }
     }
     private func snapshot() throws -> [URL:Data] {
         try check(folder)
@@ -110,6 +146,7 @@ public final class ReviewStore {
     public func load() throws -> String {
         loaded=false
         original = try snapshot()
+        state = Details(nextId:1,shapes:[:])
         var s = Session()
         let decoder = JSONDecoder()
         if let data = original[json] {
@@ -122,21 +159,25 @@ public final class ReviewStore {
             throw Issue("仅发现旧版 REVIEW.md，已停止自动写入以保护原意见")
         }
         if let data = original[details] {
-            let state = try decoder.decode(Details.self, from:data)
+            state = try decoder.decode(Details.self, from:data)
             s.nextId = state.nextId
             s.draft = state.draft
+            s.editDraft = state.editDraft
+            s.verified = state.verified
             for i in s.notes.indices { s.notes[i].shapes = state.shapes[s.notes[i].id] ?? [] }
         }
         try validate(s)
+        let stale = Set(state.pendingShots ?? [])
         for i in s.notes.indices {
             let path = folder.appendingPathComponent(s.notes[i].imageName)
             try check(path)
-            if !files.fileExists(atPath:path.path) { s.notes[i].shot = nil }
+            if stale.contains(s.notes[i].id) || !files.fileExists(atPath:path.path) { s.notes[i].shot = nil }
         }
         let imageIDs = (try? files.contentsOfDirectory(atPath:shots.path))?.compactMap {
             $0.hasSuffix(".jpg") ? Int($0.dropLast(4)) : nil
         }.filter { $0 > 0 && $0 < 1_000_000_000 } ?? []
         s.nextId = max(1,s.nextId,(s.notes.map(\.id).max() ?? 0)+1,(imageIDs.max() ?? 0)+1)
+        state.nextId = s.nextId
         loaded = true
         return String(decoding:try encoder.encode(s),as:UTF8.self)
     }
@@ -146,14 +187,33 @@ public final class ReviewStore {
         try bytes.write(to:url,options:.atomic)
         original[url] = bytes
     }
-    private func commit(_ s: Session) throws {
+    private func writeState(_ next:Details) throws {
+        try write(try encoder.encode(next),to:details)
+        state=next
+    }
+    public func saveDraftOnly(_ raw:String) throws {
+        try check(folder)
+        guard loaded, try read(details) == original[details] else {
+            throw Issue("草稿已在外部更改，已暂停保存。请导出副本后重新打开")
+        }
+        let update=try JSONDecoder().decode(DraftUpdate.self,from:Data(raw.utf8))
+        var next=state
+        next.draft=update.draft
+        next.editDraft=update.editDraft
+        next.verified=update.verified ?? state.verified
+        try files.createDirectory(at:folder,withIntermediateDirectories:true)
+        try writeState(next)
+    }
+    private func commit(_ s: Session, stale:Set<Int>) throws {
         let exported = s.notes.map { note -> Note in
             var n = note
             n.shapes = nil
             return n
         }
         let doc = Document(video:recordName, fps:fps, savedAt:ISO8601DateFormatter().string(from:Date()), notes:exported)
-        let d = Details(nextId:s.nextId, draft:s.draft, shapes:Dictionary(uniqueKeysWithValues:s.notes.map{($0.id, $0.shapes ?? [])}))
+        let d = Details(nextId:s.nextId, draft:s.draft, editDraft:s.editDraft, verified:s.verified,
+                        shapes:Dictionary(uniqueKeysWithValues:s.notes.map{($0.id, $0.shapes ?? [])}),
+                        pendingShots:stale.isEmpty ? nil : stale.sorted())
         guard var object = try JSONSerialization.jsonObject(with:encoder.encode(doc)) as? [String:Any],
               var records=object["notes"] as? [[String:Any]] else { throw Issue("批注编码失败") }
         for i in records.indices {
@@ -161,22 +221,27 @@ public final class ReviewStore {
         }
         object["notes"]=records
         let bytes = try JSONSerialization.data(withJSONObject:object,options:[.prettyPrinted,.sortedKeys,.withoutEscapingSlashes])
-        try write(try encoder.encode(d),to:details)
+        try writeState(d)
         try write(Data(makeMarkdown(exported).utf8),to:markdown)
         try write(bytes,to:json)
     }
-    /// Commit text and strokes before starting the slower frame extraction.
     public func save(_ raw: String, compatibility:Bool=false) throws -> Saved {
+        try save(raw,compatibility:compatibility,refreshShots:[])
+    }
+    /// Commit text and strokes before extraction. Keep a failed replacement
+    /// on disk but never advertise the obsolete JPEG as the edited frame.
+    public func save(_ raw:String, compatibility:Bool=false, refreshShots:Set<Int>) throws -> Saved {
         guard loaded, try snapshot() == original else { throw Issue("审片记录已在外部更改，已暂停保存。请导出副本后重新打开") }
         var s = try JSONDecoder().decode(Session.self,from:Data(raw.utf8))
         try validate(s)
         try files.createDirectory(at:shots, withIntermediateDirectories:true)
+        var stale=refreshShots.union(state.pendingShots ?? []).intersection(s.notes.map(\.id))
         for i in s.notes.indices {
             let path = folder.appendingPathComponent(s.notes[i].imageName)
             try check(path)
-            s.notes[i].shot = files.fileExists(atPath:path.path) ? s.notes[i].imageName : nil
+            s.notes[i].shot = !stale.contains(s.notes[i].id) && files.fileExists(atPath:path.path) ? s.notes[i].imageName : nil
         }
-        try commit(s)
+        try commit(s,stale:stale)
         let pending = s.notes.indices.filter { s.notes[$0].shot == nil }
         if !pending.isEmpty {
             let generator = compatibility ? nil:AVAssetImageGenerator(asset:AVURLAsset(url:movie))
@@ -195,10 +260,11 @@ public final class ReviewStore {
                         try data.write(to:path,options:.atomic)
                     }
                     s.notes[i].shot = note.imageName
+                    stale.remove(note.id)
                 } catch { continue }
             }
             guard try snapshot() == original else { throw Issue("审片文件已被外部修改，保留本次截图") }
-            try commit(s)
+            try commit(s,stale:stale)
         }
         return Saved(ids:s.notes.filter{$0.shot != nil}.map(\.id),missing:s.notes.filter{$0.shot == nil}.map(\.id))
     }
@@ -210,7 +276,9 @@ public final class ReviewStore {
             let mark = n.mark
             var box = "x=\(mark.x), y=\(mark.y)"
             if let w=mark.w, let h=mark.h { box += ", w=\(w), h=\(h)" }
-            lines += ["## #\(n.id) [\(n.time) · 第 \(n.frame) 帧] \(n.kind)" + (n.status == "done" ? "（已完成）" : ""),
+            let times = n.time + (n.endTime.map { " → " + $0 } ?? "")
+            let frames = String(n.frame) + (n.endFrame.map { "–\($0)" } ?? "")
+            lines += ["## #\(n.id) [\(times) · 第 \(frames) 帧] \(n.kind)" + (n.status == "done" ? "（已完成）" : ""),
                       "- **修改意见**：\(n.text)","- **画面位置（归一化 0~1）**：\u{60}\(box)\u{60}"]
             if let t=n.transcript?.text { lines.append("- **当时口播**："+t) }
             if let path=n.shot { lines.append("- **标注截图**：\u{60}"+path+"\u{60}") }
@@ -224,6 +292,23 @@ public final class ReviewStore {
     }
     public func thumbnail(id:Int) throws -> String {
         "data:image/jpeg;base64," + (try thumbnailBytes(id:id,maxSize:260)).base64EncodedString()
+    }
+    public func reference(at url:URL) throws -> ReviewReference {
+        let dir=url.standardizedFileURL
+        guard dir.isFileURL, dir.pathExtension.lowercased()=="review" else {throw Issue("请选择旧版 .review 文件夹")}
+        try check(dir)
+        let path=dir.resolvingSymlinksInPath().path
+        guard path != folder.standardizedFileURL.resolvingSymlinksInPath().path else {throw Issue("请选择其他版本的审片记录")}
+        guard let data=try read(dir.appendingPathComponent("notes.json")) else {throw Issue("旧版批注暂时不可用")}
+        let doc=try JSONDecoder().decode(Document.self,from:data)
+        guard doc.schemaVersion==1, doc.fps>0, !doc.video.isEmpty, !doc.video.contains("/"),
+              ![".",".."].contains(doc.video) else {throw Issue("无法识别这份旧版记录")}
+        try validate(Session(notes:doc.notes))
+        let source=ReviewStore(movie:dir.deletingLastPathComponent().appendingPathComponent(doc.video),fps:doc.fps,output:dir)
+        // Keep local paths out of the new sidecar. Identical note numbers in different cuts are independent.
+        let key=Data(SHA256.hash(data:Data((path+"\n"+doc.video).utf8))).base64EncodedString()
+        let notes=doc.notes.map(CardNote.init).sorted{($0.seconds,$0.id)<($1.seconds,$1.id)}
+        return ReviewReference(name:doc.video,key:key,notes:notes,source:source)
     }
     func thumbnailBytes(id:Int,maxSize:Int) throws -> Data {
         guard id > 0 else { throw Issue("无效编号") }
@@ -241,7 +326,8 @@ public final class ReviewStore {
         let session = try JSONDecoder().decode(Session.self,from:Data(raw.utf8))
         try validate(session)
         try files.createDirectory(at:export.shots,withIntermediateDirectories:true)
-        for n in session.notes {
+        let stale=Set(state.pendingShots ?? [])
+        for n in session.notes where !stale.contains(n.id) {
             let src=folder.appendingPathComponent(n.imageName)
             if let bytes=try read(src) { try bytes.write(to:export.folder.appendingPathComponent(n.imageName),options:.withoutOverwriting) }
         }

@@ -2,6 +2,10 @@ import AppKit
 import AVFoundation
 import ReviewCore
 
+func clockInterval(fps:Double) -> CMTime {
+    CMTime(value:1,timescale:CMTimeScale(min(60,max(30,fps.rounded()))))
+}
+
 struct MovieInfo {
     let url: URL
     enum Engine { case native(AVURLAsset), compatible(CompatibilitySource) }
@@ -77,6 +81,12 @@ struct MovieInfo {
         return now.isFinite ? max(0,min(now,info?.lastFrame ?? 0)) : 0
     }
     var playing: Bool { desiredRate>0 }
+    func setAudio(volume:Float, muted:Bool) {
+        player.volume=volume
+        player.isMuted=muted
+        alternate?.feed.sound?.volume=volume
+        alternate?.feed.sound?.isMuted=muted
+    }
     func display(in rect:CGRect) {
         layer.frame=rect
         layer.isHidden=alternate != nil
@@ -124,6 +134,7 @@ struct MovieInfo {
                 }else{self.onTime?(self.time,false)}
             }
             alternate=p
+            p.feed.sound?.volume=player.volume
             p.layer.frame=layer.frame
             layer.superlayer?.insertSublayer(p.layer,above:layer)
             seek(to:start,preview:false){_ in}
@@ -151,7 +162,7 @@ struct MovieInfo {
             }
         }
         // Video frames stay inside AVFoundation. Only a small clock value goes to WebKit.
-        observer=player.addPeriodicTimeObserver(forInterval:CMTime(value:1,timescale:20),queue:.main){[weak self] _ in
+        observer=player.addPeriodicTimeObserver(forInterval:clockInterval(fps:meta.fps),queue:.main){[weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.playing, !self.seeking else{return}
                 self.onTime?(self.time,false)
@@ -220,7 +231,7 @@ struct MovieInfo {
         let dest=min(info.lastFrame,max(0,seconds))
         let frameTime=(dest*info.fps).rounded()/info.fps
         let at=CMTime(seconds:min(frameTime,info.lastFrame),preferredTimescale:60000)
-        let tolerance=preview ? CMTime(seconds:0.14,preferredTimescale:600) : .zero
+        let tolerance=preview ? CMTime(seconds:0.25,preferredTimescale:600) : .zero
         seeking=true
         if let alternate {
             alternate.feed.seek(at.seconds,preview:preview){ [weak self,weak alternate] result in
@@ -239,6 +250,7 @@ struct MovieInfo {
             return
         }
         player.pause()
+        player.currentItem?.cancelPendingSeeks()
         player.seek(to:at,toleranceBefore:tolerance,toleranceAfter:tolerance){ [weak self] _ in
             DispatchQueue.main.async {
                 guard let self, self.serial==ticket else {completion(dest); return}

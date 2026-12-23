@@ -26,11 +26,12 @@ public struct FileStamp:Codable,Equatable {
 public struct CardNote: Codable {
     public let id:Int
     public let time,kind,text,status:String
+    public let endTime:String?
     public let seconds:Double
     public let caption:String
     public let shot:Bool
     init(_ n:Note) {
-        id=n.id;time=n.time;seconds=n.seconds;kind=n.kind;text=n.text;status=n.status
+        id=n.id;time=n.time;endTime=n.endTime;seconds=n.seconds;kind=n.kind;text=n.text;status=n.status
         caption=n.transcript?.text ?? "";shot=n.shot==n.imageName
     }
 }
@@ -74,7 +75,7 @@ public struct HistoryItem:Codable {
             }
         }
         notes=state.notes.map(CardNote.init).sorted{($0.seconds,$0.id)<($1.seconds,$1.id)}
-        hasDraft=state.draft != nil
+        hasDraft=state.draft != nil || state.editDraft != nil
     }
     public func verifyForTrash() throws {
         guard playable, video.isFileURL,

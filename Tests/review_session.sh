@@ -20,5 +20,5 @@ cat > "$root/Demo.srt" <<'SRT'
 逐帧标注测试
 SRT
 unset REVIEW_ARCHIVE REVIEW_FORMATS REVIEW_FOUR
-REVIEW_SOURCE="$movie" "$app/Contents/MacOS/WeixunReview"
+REVIEW_SOURCE="$movie" REVIEW_INTERACTIONS=1 "$app/Contents/MacOS/WeixunReview"
 Tests/dual_playback.sh "$movie"

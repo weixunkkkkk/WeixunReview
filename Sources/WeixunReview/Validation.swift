@@ -31,6 +31,16 @@ extension ReviewApp {
             if let b=try await probe("return Boolean("+expr+")") as? Bool,b{return}
             await delay(80)
         }
+        if let base=store?.folder.deletingLastPathComponent(), base.lastPathComponent.hasPrefix("review-qa-") {
+            let state=try? await probe("""
+            const img=document.querySelector('.note-card.active img');
+            return JSON.stringify({panel:document.querySelector('.side-panel:not([hidden])')?.id,
+              focus:document.activeElement.id,scroll:notesList.scrollTop,list:notesList.getBoundingClientRect(),
+              image:img?.getBoundingClientRect(),visible:img?.visible,alt:img?.alt,source:img?.hasAttribute('src')})
+            """)
+            qaLog("UI \(String(describing:state))")
+            try? await pagePicture(base.appendingPathComponent("timeout.png"))
+        }
         throw Issue("Timeout: "+expr)
     }
     func checkApp() async {
@@ -113,7 +123,13 @@ extension ReviewApp {
             }
             if(!drawCountHint.textContent.includes('4'))throw Error('drawing');
             noteInput.value="测试替换特写";
-            noteInput.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",metaKey:true,bubbles:true}));
+            const enter=extra=>noteInput.dispatchEvent(new KeyboardEvent("keydown",
+              {key:"Enter",bubbles:true,cancelable:true,...extra}));
+            if(!enter({isComposing:true})) throw Error("IME Return intercepted");
+            if(enter({repeat:true})) throw Error("held Return would insert a newline");
+            await Promise.resolve();
+            if(noteInput.value!=="测试替换特写" || document.querySelector('.note-card')) throw Error("premature submit");
+            if(enter({})) throw Error("Return would insert a newline");
             """)
             try await waitForPage("saveState.textContent==='已自动保存' && document.querySelector('.note-thumb')?.naturalWidth>0")
             guard let review=store?.folder else {throw Issue("lost store")}
@@ -143,6 +159,24 @@ extension ReviewApp {
             let thumbs=try await probe("return document.querySelectorAll('.note-thumb[src]').length") as? Int ?? -1
             qaLog("Thumbnails loaded \(thumbs) / 21")
             try require(thumbs>=1 && thumbs<20,"thumbnail memory limit")
+            func batchNotes() throws -> NSArray {
+                let json=try JSONSerialization.jsonObject(with:Data(contentsOf:doc)) as! [String:Any]
+                return json["notes"] as! NSArray
+            }
+            let beforeBatch=try batchNotes()
+            let originalShot=FileStamp.read(review.appendingPathComponent("shots/1.jpg"))
+            _=try await probe("document.querySelector('[data-filter=open]').click();btnCompleteAll.click()")
+            try await waitForPage("""
+            saveState.textContent==='已自动保存' && btnCompleteAll.classList.contains('undo') &&
+            !document.querySelector('.note-card:not([hidden])') && document.querySelectorAll('.timeline-dot.done').length===21
+            """)
+            let completed=try batchNotes() as! [[String:Any]]
+            try require(completed.count==21 && completed.allSatisfy{$0["status"] as? String=="done"},"batch status on disk")
+            try require(try String(contentsOf:review.appendingPathComponent("REVIEW.md")).contains("待改条数：0 / 总计 21"),"batch markdown")
+            _=try await probe("btnCompleteAll.click()")
+            try await waitForPage("saveState.textContent==='已自动保存' && document.querySelectorAll('.note-card:not([hidden])').length===20")
+            try require(try batchNotes()==beforeBatch && FileStamp.read(review.appendingPathComponent("shots/1.jpg"))==originalShot,"batch undo changed notes or screenshot")
+            qaLog("PASS complete 20 open, preserve 1 done, filter, timeline, JSON, Markdown and undo")
             _=try await probe("document.querySelector('[data-filter=done]').click()")
             try await waitForPage("document.querySelectorAll('.note-card:not([hidden])').length===1")
             await switchMovie(nil)
@@ -203,6 +237,9 @@ extension ReviewApp {
             _=try await probe("document.querySelectorAll('.archive-item')[1].click()")
             try await waitForPage("document.querySelector('.archive-foot .mono').textContent==='00:12.04'")
             qaLog("PASS history \(entries.count), unlinked clip, offline review and original screenshots")
+            if ProcessInfo.processInfo.environment["REVIEW_INTERACTIONS"]=="1" {
+                try await checkInteractions(src,dir,old:entry)
+            }
             qaLog("QA COMPLETE")
             exit(0)
         } catch {
@@ -211,6 +248,160 @@ extension ReviewApp {
             qaLog("State \(String(describing:d))")
             exit(2)
         }
+    }
+    private func checkInteractions(_ source:URL,_ dir:URL,old:HistoryItem) async throws {
+        let cut=dir.appendingPathComponent("Interaction-V2.mp4")
+        try FileManager.default.createSymbolicLink(at:cut,withDestinationURL:source)
+        let srt="""
+        1
+        00:00:00,000 --> 00:00:01,000
+        第一段
+
+        2
+        00:00:01,000 --> 00:00:02,000
+        第二段
+
+        3
+        00:00:02,000 --> 00:00:04,000
+        第三段
+        """
+        try srt.write(to:cut.deletingPathExtension().appendingPathExtension("srt"),atomically:true,encoding:.utf8)
+        await switchMovie(cut)
+        guard let folder=store?.folder else {throw Issue("missing test project")}
+        let notes=folder.appendingPathComponent("notes.json"), details=folder.appendingPathComponent(".weixun-state.json")
+        let history=library.root.appendingPathComponent("history.json")
+        let indexStamp=FileStamp.read(history)
+        let saved="saveState.textContent==='已自动保存'"
+        func readNotes() throws -> [[String:Any]] {
+            let doc=try JSONSerialization.jsonObject(with:Data(contentsOf:notes)) as! [String:Any]
+            return doc["notes"] as! [[String:Any]]
+        }
+        _=try await probe("""
+        window.press=(key,opts={})=>document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true,...opts}));
+        window.typeNote=text=>{noteInput.value=text;noteInput.dispatchEvent(new Event('input'))};
+        press(']'); press('l');
+        """)
+        try await waitForPage("btnPlay.classList.contains('playing') && tcDisplay.textContent!=='00:00.00'")
+        _=try await probe("""
+        const r=timelineTrack.getBoundingClientRect();
+        timelineWrap.dispatchEvent(new PointerEvent('pointermove',{clientX:r.left+1,clientY:r.top+12}));
+        if(timelineTip.hidden || !timelineTip.textContent.includes("第一段")) throw Error('hover');
+        timelineWrap.dispatchEvent(new PointerEvent('pointerleave'));
+        """)
+        try require(film.playing,"hover paused playback")
+        _=try await probe("noteInput.focus(); typeNote('调低 BGM 音量')")
+        try await waitForPage("!btnPlay.classList.contains('playing') && kindSelect.value==='音频/配音/BGM'")
+        await delay(100)
+        let locked=film.time
+        try await waitForPage(saved)
+        try require(!film.playing && abs(film.time-locked)<0.001,"compose drift")
+        try require(FileStamp.read(notes)==nil && FileStamp.read(folder.appendingPathComponent("REVIEW.md"))==nil &&
+                    FileStamp.read(details) != nil && FileStamp.read(history)==indexStamp,"draft wrote public files or library")
+        _=try await probe("""
+        if(!press('Enter',{shiftKey:true}) || !press('Enter',{keyCode:229})) throw Error("IME or line break");
+        press('Enter')
+        """)
+        try await waitForPage(saved+" && totalCount.textContent==='1' && btnPlay.classList.contains('playing')")
+        try require(film.playing && film.player.rate==1.25 && film.player.isMuted,"speed or QA mute")
+        try require(try readNotes().first?["frame"] as? Int==Int(floor(locked*30+0.0001)),"submitted at wrong frame")
+        _=try await probe("resumeAfterNote.click(); press('n'); typeNote('字幕错字'); press('Enter')")
+        try await waitForPage(saved+" && totalCount.textContent==='2'")
+        try require(!film.playing && !resumeAfterNote,"resume switch")
+        _=try await probe("press('n'); typeNote('隐私打码'); press('Enter',{metaKey:true})")
+        try await waitForPage(saved+" && totalCount.textContent==='3' && btnPlay.classList.contains('playing')")
+        _=try await probe("press('k'); press('j')")
+        try await waitForPage("tcDisplay.textContent==='00:00.00'")
+        await delay(160)
+        _=try await probe("for(let i=0;i<15;i++) press('ArrowRight',{repeat:i>0})")
+        await delay(360)
+        try require(!film.playing && abs(film.time-0.5)<0.002,"held step target")
+        qaLog("PASS draft-only I/O, focus lock, N, IME, resume switch, forced playback and coalesced steps")
+        _=try await probe("""
+        press('i'); press('c');
+        cueSearch.value='第三'; cueSearch.dispatchEvent(new Event('input'));
+        if(document.querySelectorAll('.cue-row').length!==1) throw Error('search');
+        document.querySelector('.cue-row').click();
+        """)
+        try await waitForPage("tcDisplay.textContent==='00:02.00' && document.querySelector('.cue-row.current')")
+        await delay(180)
+        _=try await probe("press('Escape');press('o'); press('n'); typeNote('删掉两句');press('Enter')")
+        try await waitForPage(saved+" && document.querySelector('.ranged .note-thumb')?.naturalWidth>0")
+        let range=try readNotes().first{$0["id"] as? Int==4}
+        try require(range?["frame"] as? Int==15 && range?["endFrame"] as? Int==60 &&
+                    (range?["transcript"] as? [String:String])?["text"]=="第一段 第二段" && !film.playing,"range or transcript")
+        let shot=folder.appendingPathComponent("shots/4.jpg"), initial=try Data(contentsOf:shot)
+        _=try await probe("""
+        press('n');typeNote('暂存的新意见');
+        document.querySelector('.ranged .edit').click();typeNote('编辑后取消');press('Escape');
+        if(noteInput.value!=='暂存的新意见')throw Error('lost draft');
+        document.querySelector('.ranged .note-text').dispatchEvent(new MouseEvent('dblclick',{bubbles:true}));
+        """)
+        await delay(250)
+        _=try await probe("""
+        const r=drawCanvas.getBoundingClientRect();
+        for(const [type,x] of [['pointerdown',0.2],['pointerup',0.5]]) {
+          drawCanvas.dispatchEvent(new PointerEvent(type,{bubbles:true,pointerId:6,button:0,clientX:r.x+x*r.width,clientY:r.y+x*r.height}));
+        }
+        kindSelect.value='其他';kindSelect.dispatchEvent(new Event('change'));
+        noteInput.focus();typeNote('改为打码');press('Enter');
+        """)
+        try await waitForPage(saved+" && document.querySelector('.ranged .note-thumb')?.naturalWidth>0 && editBar.hidden")
+        let changed=try Data(contentsOf:shot)
+        try require(changed != initial && (try readNotes().first{$0["id"] as? Int==4}?["kind"] as? String)=="其他","edited shot or category")
+        _=try await probe("document.querySelector('.ranged .delete').click();press('z',{metaKey:true})")
+        try await waitForPage(saved+" && document.querySelector('.ranged .note-text')?.textContent==='改为打码' && undoToast.hidden")
+        try require(try Data(contentsOf:shot)==changed,"undo lost shot")
+        saveNotes()
+        try await waitForPage("toast.textContent==='已保存审片记录'")
+        qaLog("PASS caption search, half-open range, edit, redraw, cancel, undo and quiet save")
+        let oldDoc=old.folder.appendingPathComponent("notes.json"), stamp=FileStamp.read(oldDoc)
+        _=try await probe("btnCompare.click()")
+        try await waitForPage("compareSelect.options.length>1")
+        _=try await probe("compareSelect.value='\(old.id.uuidString)';compareSelect.dispatchEvent(new Event('change'))")
+        try await waitForPage("document.querySelector('.reference-jump img')?.naturalWidth>0")
+        _=try await probe("document.querySelector('.reference-jump').click(); document.querySelector('.reference-check input').click()")
+        try await waitForPage(saved+" && tcDisplay.textContent==='00:12.03'")
+        try require(abs(film.time-12.1)<0.002 && FileStamp.read(oldDoc)==stamp,"comparison changed source")
+        try require(try readNotes().count==4 && !String(contentsOf:notes).contains("暂存的新意见"),"comparison or draft leaked")
+        try await pagePicture(dir.appendingPathComponent("compare.png"))
+        _=windowShouldClose(window)
+        try await waitForPage("!library.hidden && !document.body.classList.contains('blocked')")
+        try require(store==nil && film.player.currentItem==nil,"window close did not release video")
+        await switchMovie(cut)
+        try await waitForPage("noteInput.value==='暂存的新意见' && !resumeAfterNote.checked")
+        _=try await probe("btnCompare.click()")
+        try await waitForPage("compareSelect.options.length>1")
+        _=try await probe("compareSelect.value='\(old.id.uuidString)';compareSelect.dispatchEvent(new Event('change'))")
+        try await waitForPage("document.querySelector('.reference-check input')?.checked")
+        _=try await probe("document.querySelector('#comparePanel .back-notes').click(); document.querySelector('.ranged .tc-chip').click()")
+        try await waitForPage("drawCountHint.textContent.includes('1')")
+        window.setContentSize(NSSize(width:880,height:540))
+        await delay(300)
+        try await waitForPage("btnAddNote.getBoundingClientRect().right<=innerWidth && noteInput.getBoundingClientRect().bottom<innerHeight && getComputedStyle(videoBox).backgroundColor==='rgba(0, 0, 0, 0)'")
+        try await waitForPage("btnCompleteAll.offsetWidth>0 && btnCompleteAll.offsetTop===btnCompareTab.offsetTop && btnCompareTab.getBoundingClientRect().right<=innerWidth")
+        try await pagePicture(dir.appendingPathComponent("narrow.png"))
+        _=try await probe("""
+        resumeAfterNote.click();speedSelect.value='2.5';speedSelect.dispatchEvent(new Event('change'));
+        press('l');press('l')
+        """)
+        try await waitForPage("speedSelect.value==='3' && btnPlay.classList.contains('playing')")
+        await delay(150)
+        try require(film.player.rate==3,"3x playback")
+        _=try await probe("""
+        const box=drawCanvas.getBoundingClientRect();
+        for(const [type,x] of [['pointerdown',0.1],['pointerup',0.6]]) {
+          drawCanvas.dispatchEvent(new PointerEvent(type,{pointerId:7,button:0,clientX:box.x+x*box.width,clientY:box.y+x*box.height}));
+        }
+        """)
+        try await waitForPage("!btnPlay.classList.contains('playing') && document.activeElement===noteInput")
+        await delay(100)
+        let penTime=film.time
+        try require(!film.playing,"pen did not lock")
+        _=try await probe("press('Enter')")
+        try await waitForPage(saved+" && btnPlay.classList.contains('playing')")
+        try require(try readNotes().last?["frame"] as? Int==Int(floor(penTime*30+0.0001)) && film.player.rate==3,"pen lock or 3x resume")
+        await switchMovie(nil)
+        qaLog("PASS read-only comparison, verification persistence, close to home, narrow overlay, pen lock and 3x resume")
     }
     func pagePicture(_ url:URL) async throws {
         let options=WKSnapshotConfiguration()
@@ -251,6 +442,9 @@ extension ReviewApp {
         let feed=playback.feed
         try require(Int(info.fps.rounded())==rate,"rate \(info.fps)")
         try require(feed.sound?.isMuted==true,"muted audio missing")
+        _=try await probe("volumeSlider.value=41;volumeSlider.dispatchEvent(new Event('input'));btnMute.click()")
+        await delay(100)
+        try require(feed.sound?.isMuted==true && feed.sound?.volume==Float(0.41) && film.player.volume==Float(0.41),"volume or QA mute")
         try require(store.folder.deletingLastPathComponent().path==url.deletingLastPathComponent().path,"scope")
         for _ in 0..<90 {if feed.output.status == .rendering {break};await delay(30)}
         try require(feed.output.status == .rendering,"first frame \(String(describing:feed.output.error))")
@@ -394,6 +588,7 @@ extension ReviewApp {
         let feed=playback.feed
         await feed.barriers()
         let ahead=feed.maxLead*30
+        qaLog("Enqueued late \(feed.lateEnqueues), min lead \(feed.minLead)s, visible \(window.occlusionState.contains(.visible)), screen max \(window.screen?.maximumFramesPerSecond ?? 0) Hz")
         if #available(macOS 14.4,*),let metric=await feed.output.videoPerformanceMetrics {
             qaLog("Renderer frames \(metric.totalNumberOfFrames), dropped \(metric.numberOfDroppedFrames), corrupt \(metric.numberOfCorruptedFrames)")
         }

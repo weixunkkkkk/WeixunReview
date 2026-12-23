@@ -36,6 +36,7 @@ final class CompatibilityFeed {
     private var videoEOF=false, audioEOF=false
     #if REVIEW_QA
     private(set) var frameCount=0, audioSamples=0, hasSignal=false, maxLead=0.0
+    private(set) var lateEnqueues=0, minLead=Double.infinity
     func barriers() async {
         await withCheckedContinuation { (c:CheckedContinuation<Void,Never>) in
             queue.async { c.resume() }
@@ -148,6 +149,9 @@ final class CompatibilityFeed {
                     enqueueVideo(frame)
                     #if REVIEW_QA
                     maxLead=max(maxLead,videoUntil-now)
+                    let remaining=videoUntil-clock.currentTime().seconds
+                    minLead=min(minLead,remaining)
+                    if remaining<0 {lateEnqueues+=1}
                     #endif
                 }
                 if let failure=output.error {throw failure}
@@ -186,7 +190,7 @@ final class CompatibilityFeed {
         layer.videoGravity = .resizeAspect
         layer.actions=["position":NSNull(),"bounds":NSNull(),"frame":NSNull(),"hidden":NSNull()]
         feed=CompatibilityFeed(source:source,layer:layer,muted:muted)
-        observer=feed.clock.addPeriodicTimeObserver(forInterval:CMTime(value:1,timescale:20),queue:.main) { t in
+        observer=feed.clock.addPeriodicTimeObserver(forInterval:clockInterval(fps:source.video.fps),queue:.main) { t in
             if t.isNumeric {tick(t.seconds)}
         }
     }

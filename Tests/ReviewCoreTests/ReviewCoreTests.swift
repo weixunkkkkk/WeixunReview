@@ -1,6 +1,7 @@
 import Foundation
 import ReviewCore
 import AppKit
+import AVFoundation
 
 func check(_ value: Bool, line: Int = #line) {
     guard value else { fatalError("Check failed at line \(line)") }
@@ -149,6 +150,123 @@ final class ReviewCoreTests {
         expectFailure { try s.save(sample) }
         expectFailure { try s.load() }
     }
+    func testDraftOnly() throws {
+        let root=try folder()
+        let store=ReviewStore(movie:root.appendingPathComponent("Draft.mp4"),fps:30)
+        _=try store.load()
+        try store.saveDraftOnly(draft)
+        let sidecar=store.folder.appendingPathComponent(".weixun-state.json")
+        check(try FileManager.default.contentsOfDirectory(atPath:store.folder.path)==[".weixun-state.json"])
+        check(try store.load().contains("未提交"))
+        _=try store.save(sample)
+        let json=store.folder.appendingPathComponent("notes.json")
+        let md=store.folder.appendingPathComponent("REVIEW.md")
+        let before=[FileStamp.read(json),FileStamp.read(md)]
+        let update=##"{"draft":{"text":"未提交草稿","kind":"隐私打码","seconds":1,"inPoint":1,"outPoint":2,"shapes":[{"type":"circle","color":"#ff4d4f"}]},"verified":{"old":[4]}}"##
+        try store.saveDraftOnly(update)
+        check(before==[FileStamp.read(json),FileStamp.read(md)])
+        let raw=try store.load()
+        let decoded=try JSONSerialization.jsonObject(with:Data(raw.utf8)) as! [String:Any]
+        check(decoded["nextId"] as? Int == 5 && raw.contains("rect") && raw.contains("circle"))
+        check((decoded["verified"] as? [String:[Int]])?["old"] == [4])
+        _=try store.save(raw)
+        for file in [json,md] {
+            let text=try String(contentsOf:file)
+            check(!text.contains("草稿") && !text.contains("verified") && !text.contains("shapes"))
+        }
+        // A draft update must not depend on externally edited published files.
+        try Data("external".utf8).write(to:json)
+        try store.saveDraftOnly(#"{"draft":null}"#)
+        check(try String(contentsOf:json)=="external")
+        expectFailure {try store.save(raw)}
+        try Data("conflict".utf8).write(to:sidecar)
+        expectFailure {try store.saveDraftOnly(update)}
+        check(try String(contentsOf:sidecar)=="conflict")
+    }
+    func testRangeCompatibility() throws {
+        let store=ReviewStore(movie:try folder().appendingPathComponent("Range.mp4"),fps:30)
+        _=try store.load()
+        let file=store.folder.appendingPathComponent("notes.json")
+        func record() throws -> [String:Any] {
+            let obj=try JSONSerialization.jsonObject(with:Data(contentsOf:file)) as! [String:Any]
+            check(obj["schemaVersion"] as? Int == 1)
+            let note=(obj["notes"] as! [[String:Any]])[0]
+            check(note["shapes"]==nil && note["shot"] is NSNull)
+            return note
+        }
+        _=try store.save(sample)
+        check(Set(try record().keys)==Set(["id","time","frame","seconds","kind","status","text","mark","transcript","shot"]))
+        let range=sample.replacingOccurrences(of:#""id":4"#,with:#""id":4,"endSeconds":18.5,"endFrame":555,"endTime":"00:18.15""#)
+        _=try store.save(range)
+        let n=try record()
+        check(n["endFrame"] as? Int==555 && n["endTime"] as? String=="00:18.15" && n["endSeconds"] as? Double==18.5)
+        check(try store.text().contains("00:12.03 → 00:18.15"))
+        _=try store.save(store.load())
+        check(try record()["endFrame"] as? Int==555)
+        expectFailure {try store.save(range.replacingOccurrences(of:"18.5",with:"12.1"))}
+        expectFailure {try store.save(sample.replacingOccurrences(of:#""id":4"#,with:#""id":4,"endFrame":555"#))}
+    }
+    func testRefreshShots() throws {
+        let movie=try folder().appendingPathComponent("Edited.mov")
+        // A real, single-frame asset exercises AVAssetImageGenerator and JPEG replacement.
+        let writer=try AVAssetWriter(outputURL:movie,fileType:.mov)
+        let input=AVAssetWriterInput(mediaType:.video,outputSettings:[
+            AVVideoCodecKey:AVVideoCodecType.jpeg, AVVideoWidthKey:320, AVVideoHeightKey:180])
+        let adaptor=AVAssetWriterInputPixelBufferAdaptor(assetWriterInput:input,sourcePixelBufferAttributes:nil)
+        writer.add(input)
+        check(writer.startWriting())
+        writer.startSession(atSourceTime:.zero)
+        var pixel:CVPixelBuffer?
+        check(CVPixelBufferCreate(nil,320,180,kCVPixelFormatType_32BGRA,nil,&pixel)==kCVReturnSuccess)
+        let buffer=pixel!
+        CVPixelBufferLockBaseAddress(buffer,[])
+        memset(CVPixelBufferGetBaseAddress(buffer),0,CVPixelBufferGetBytesPerRow(buffer)*180)
+        CVPixelBufferUnlockBaseAddress(buffer,[])
+        check(adaptor.append(buffer,withPresentationTime:.zero))
+        writer.endSession(atSourceTime:CMTime(value:1,timescale:30))
+        input.markAsFinished()
+        let complete=DispatchSemaphore(value:0)
+        writer.finishWriting{complete.signal()}
+        check(complete.wait(timeout:.now()+10) == .success && writer.status == .completed)
+        let raw=sample.replacingOccurrences(of:"12.1",with:"0").replacingOccurrences(of:"363",with:"0")
+            .replacingOccurrences(of:"00:12.03",with:"00:00.00")
+        let store=ReviewStore(movie:movie,fps:30)
+        _=try store.load()
+        check(try store.save(raw).ids==[4])
+        let shot=store.folder.appendingPathComponent("shots/4.jpg")
+        let bytes=try Data(contentsOf:shot), thumb=try store.thumbnail(id:4)
+        let changed=raw.replacingOccurrences(of:"#ff4d4f",with:"#00ff00")
+        _=try store.save(changed)
+        check(try Data(contentsOf:shot)==bytes)
+        check(try store.save(changed,refreshShots:[4]).ids==[4])
+        check(try Data(contentsOf:shot) != bytes)
+        check(try store.thumbnail(id:4) != thumb)
+        let updated=try Data(contentsOf:shot)
+        try FileManager.default.moveItem(at:movie,to:movie.appendingPathExtension("offline"))
+        check(try store.save(raw,refreshShots:[4]).missing==[4])
+        check(try Data(contentsOf:shot)==updated)
+        _=try store.load()
+        check(try store.save(raw).missing==[4])
+    }
+    func testReadOnlyComparison() throws {
+        let root=try folder()
+        let old=ReviewStore(movie:root.appendingPathComponent("V1.mp4"),fps:30)
+        let current=ReviewStore(movie:root.appendingPathComponent("V2.mp4"),fps:30)
+        _=try old.load()
+        _=try old.save(sample)
+        try old.saveDraftOnly(draft)
+        let doc=old.folder.appendingPathComponent("notes.json")
+        let before=FileStamp.read(doc)
+        _=try current.load()
+        let ref=try current.reference(at:old.folder)
+        check(ref.notes.count==1 && ref.notes.first?.id==4)
+        check(try !String(decoding:JSONEncoder().encode(ref.notes),as:UTF8.self).contains("未提交"))
+        try current.saveDraftOnly(#"{"verified":{"\#(ref.key)":[4]}}"#)
+        _=try current.save(current.load())
+        check(before==FileStamp.read(doc))
+        check(try !current.text().contains("替换特写"))
+        expectFailure {try current.reference(at:current.folder)}
+    }
 }
 
 
@@ -162,6 +280,10 @@ final class ReviewCoreTests {
         try suite.testLibraryAndIdentity()
         try suite.testMissingNotesPreventsTrash()
         try suite.testCachedPosterOffline()
-        print("PASS 7 storage tests: draft, recovery, conflict, paths, links, trash preconditions, offline poster")
+        try suite.testDraftOnly()
+        try suite.testRangeCompatibility()
+        try suite.testRefreshShots()
+        try suite.testReadOnlyComparison()
+        print("PASS 11 storage tests: 7 original + draft-only, ranges, shot refresh, read-only comparison")
     }
 }
