@@ -1,0 +1,550 @@
+import AppKit
+import WebKit
+import AVFoundation
+import UniformTypeIdentifiers
+import ReviewCore
+
+let supportedMovies = ["mp4","mov","m4v","mkv","webm","mxf","avi"]
+let supportedCaptions = ["srt","vtt"]
+let appTitle = "微醺审片台"
+let storageQueue = DispatchQueue(label:"studio.weixun.review.io",qos:.userInitiated)
+func fileTask<T>(_ block:@escaping () throws -> T) async throws -> T {
+    try await withCheckedThrowingContinuation { continuation in
+        storageQueue.async {
+            continuation.resume(with:Result{ try autoreleasepool(invoking:block) })
+        }
+    }
+}
+
+final class DropWebView: WKWebView {
+    var onDrop: (([URL])->Void)?
+    func urls(_ sender:NSDraggingInfo) -> [URL] {
+        let items=sender.draggingPasteboard.readObjects(forClasses:[NSURL.self],options:[.urlReadingFileURLsOnly:true]) as? [URL] ?? []
+        return items.filter{ (supportedMovies+supportedCaptions).contains($0.pathExtension.lowercased()) }
+    }
+    override func draggingEntered(_ sender:NSDraggingInfo) -> NSDragOperation {
+        if urls(sender).isEmpty { return super.draggingEntered(sender) }
+        evaluateJavaScript("window.draggingFiles?.(true)")
+        return .copy
+    }
+    override func draggingUpdated(_ sender:NSDraggingInfo) -> NSDragOperation {
+        urls(sender).isEmpty ? super.draggingUpdated(sender) : .copy
+    }
+    override func draggingExited(_ sender:NSDraggingInfo?) {
+        evaluateJavaScript("window.draggingFiles?.(false)")
+        super.draggingExited(sender)
+    }
+    override func prepareForDragOperation(_ sender:NSDraggingInfo) -> Bool {
+        !urls(sender).isEmpty || super.prepareForDragOperation(sender)
+    }
+    override func performDragOperation(_ sender:NSDraggingInfo) -> Bool {
+        evaluateJavaScript("window.draggingFiles?.(false)")
+        let list=urls(sender)
+        guard !list.isEmpty else {return super.performDragOperation(sender)}
+        onDrop?(list)
+        return true
+    }
+}
+
+@MainActor final class ReviewApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHandlerWithReply {
+    var window:NSWindow!
+    var web:DropWebView!
+    let film=Movie()
+    var store:ReviewStore?
+    var currentID:UUID?
+    lazy var library:ReviewLibrary = {
+        let fm=FileManager.default
+        let root=isTesting ? fm.temporaryDirectory.appendingPathComponent("review-index-"+UUID().uuidString)
+               : fm.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("WeixunReview")
+        return ReviewLibrary(root:root)
+    }()
+    var project=""
+    var scriptReady=false, switching=false, exiting=false
+    var pending:[URL]=[]
+    var srtURL:URL?
+    var timerInFlight=false
+    let defaults=UserDefaults.standard
+    var recentMenu=NSMenu()
+    weak var trashButton:NSButton?
+    var isTesting:Bool {
+        #if REVIEW_QA
+        return true
+        #else
+        return false
+        #endif
+    }
+    func applicationDidFinishLaunching(_ notification:Notification){
+        NSApp.setActivationPolicy(.regular)
+        NSApp.appearance=NSAppearance(named:.darkAqua)
+        setupMenus()
+        let screen=NSScreen.main?.visibleFrame ?? NSRect(x:0,y:0,width:1440,height:900)
+        let w=min(1580,max(900,screen.width-54))
+        let h=min(1000,max(590,screen.height-84))
+        window=NSWindow(contentRect:NSRect(x:0,y:0,width:w,height:h),styleMask:[.titled,.closable,.resizable,.miniaturizable],backing:.buffered,defer:false)
+        window.title=isTesting ? appTitle+" · 静音自动测试":appTitle
+        if isTesting {
+            window.ignoresMouseEvents=true
+            window.isRestorable=false
+        }
+        window.minSize=NSSize(width:880,height:568)
+        window.delegate=self
+        window.isReleasedWhenClosed=false
+        window.center()
+        window.backgroundColor=NSColor(srgbRed:0.047,green:0.047,blue:0.063,alpha:1)
+        window.collectionBehavior.insert(.fullScreenPrimary)
+        if !isTesting {window.setFrameAutosaveName("ReviewWindow")}
+        let root=window.contentView!
+        root.wantsLayer=true
+        film.layer.isHidden=true
+        root.layer!.addSublayer(film.layer)
+        let config=WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.userContentController.addScriptMessageHandler(self,contentWorld:.page,name:"review")
+        config.preferences.javaScriptCanOpenWindowsAutomatically=false
+        web=DropWebView(frame:root.bounds,configuration:config)
+        web.setValue(false,forKey:"drawsBackground")
+        web.autoresizingMask=[.width,.height]
+        web.navigationDelegate=self
+        web.registerForDraggedTypes([.fileURL])
+        web.onDrop={ [weak self] urls in self?.accept(urls) }
+        root.addSubview(web)
+        film.onTime={ [weak self] t,ended in self?.sendClock(t,ended) }
+        film.onError={ [weak self] message in self?.notify(message) }
+        film.onSwitch={ [weak self] info in
+            guard let self else{return}
+            self.web.callAsyncJavaScript("window.setMovieEngine(meta,rate,duration,ratio)",
+                arguments:["meta":info.summary,"rate":info.fps,"duration":info.duration,"ratio":Double(info.width)/Double(info.height)],
+                in:nil,in:.page,completionHandler:nil)
+            self.notify("已自动切换至兼容播放")
+        }
+        if isTesting {window.orderBack(nil)}
+        else {
+            window.makeKeyAndOrderFront(nil)
+            window.makeFirstResponder(web)
+            NSApp.activate(ignoringOtherApps:true)
+        }
+        if pending.isEmpty {
+            pending=CommandLine.arguments.dropFirst().filter{$0.hasPrefix("/")}.map{URL(fileURLWithPath:$0)}
+        }
+        mount()
+    }
+    func mount(){
+        do {
+            guard let dir=Bundle.main.resourceURL else { throw Issue("应用资源目录不存在") }
+            let page=try String(contentsOf:dir.appendingPathComponent("index.html"),encoding:.utf8)
+            let js=try String(contentsOf:dir.appendingPathComponent("review.js"),encoding:.utf8)
+            let home=try String(contentsOf:dir.appendingPathComponent("library.js"),encoding:.utf8)
+            web.loadHTMLString(page.replacingOccurrences(of:"/*REVIEW_SCRIPT*/",with:js+"\n"+home),baseURL:nil)
+        } catch { showError(error) }
+    }
+    func webView(_ webView:WKWebView,decidePolicyFor action:WKNavigationAction,decisionHandler:@escaping(WKNavigationActionPolicy)->Void) {
+        decisionHandler(action.request.url?.absoluteString=="about:blank" && action.targetFrame?.isMainFrame==true ? .allow:.cancel)
+    }
+    func webViewWebContentProcessDidTerminate(_ webView:WKWebView) {
+        _=film.pause()
+        scriptReady=false
+        pending=[store?.movie,srtURL].compactMap{$0}
+        rememberTime()
+        project="";store=nil;currentID=nil;film.unload()
+        mount()
+    }
+    func application(_ application:NSApplication,open urls:[URL]){
+        accept(urls)
+    }
+    func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows flag:Bool)->Bool {
+        window?.makeKeyAndOrderFront(nil)
+        return true
+    }
+    func windowDidEnterFullScreen(_ notification:Notification){ web.evaluateJavaScript("fullScreenState(true)") }
+    func windowDidExitFullScreen(_ notification:Notification){ web.evaluateJavaScript("fullScreenState(false)") }
+    func windowShouldClose(_ sender:NSWindow)->Bool { NSApp.terminate(nil);return false }
+    func applicationShouldTerminate(_ sender:NSApplication)->NSApplication.TerminateReply {
+        guard scriptReady, store != nil else {return .terminateNow}
+        if switching || exiting {return .terminateCancel}
+        exiting=true
+        Task {
+            do {
+                try await flushPage()
+                rememberTime()
+                film.unload()
+                sender.reply(toApplicationShouldTerminate:true)
+            } catch {
+                exiting=false
+                unlock()
+                let alert=NSAlert()
+                alert.messageText="还有批注未能保存"
+                alert.informativeText="可以返回审片台，在右上角「⋯」导出审片副本。"
+                alert.addButton(withTitle:"返回审片台")
+                alert.addButton(withTitle:"放弃未保存的修改并退出")
+                sender.reply(toApplicationShouldTerminate:alert.runModal() == .alertSecondButtonReturn)
+            }
+        }
+        return .terminateLater
+    }
+    func js(_ expression:String,args:[String:Any]=[:]) async throws -> Any? {
+        try await web.callAsyncJavaScript(expression,arguments:args,contentWorld:.page)
+    }
+    func sendClock(_ t:Double,_ ended:Bool) {
+        guard scriptReady,!project.isEmpty,!timerInFlight || ended else {return}
+        timerInFlight=true
+        web.evaluateJavaScript("window.tick('\(project)',\(t),\(ended))"){[weak self] _,_ in self?.timerInFlight=false}
+    }
+    func notify(_ message:String){
+        web.callAsyncJavaScript("window.appToast?.(msg,4000)",arguments:["msg":message],in:nil,in:.page,completionHandler:nil)
+    }
+    func showError(_ error:Error) {
+        if isTesting { NSLog("Review QA error %@",error.localizedDescription);return }
+        let alert=NSAlert()
+        alert.messageText="微醺审片台"
+        alert.informativeText=error.localizedDescription
+        alert.beginSheetModal(for:window)
+    }
+    func flushPage() async throws {
+        if !scriptReady {return}
+        _=try await js("window.lockReview(true);return await window.finishEditing()")
+        if let id=currentID {
+            let lib=library,t=film.time
+            try await fileTask {
+                var item=try lib.item(id)
+                item.time=t
+                try lib.put(item)
+            }
+        }
+    }
+    func unlock(){
+        web.evaluateJavaScript("""
+        window.lockReview(false);
+        Boolean(!document.body.matches('.saving,.blocked') && !document.querySelector('.shell').inert &&
+             ['btnPlay','btnAddNote','btnSaveFolder','noteInput'].every(id=>!document.getElementById(id).disabled))
+        """) { [weak self] value,_ in
+            if let self, !self.isTesting {self.defaults.set(value as? Bool ?? false,forKey:"reviewControlsReady")}
+        }
+    }
+    func rememberTime(){
+        guard let url=store?.movie,!isTesting else{return}
+        var history=defaults.dictionary(forKey:"positions") as? [String:Double] ?? [:]
+        history[url.path]=film.time
+        if history.count>80 { history=history.filter{recentPaths.contains($0.key)} }
+        defaults.set(history,forKey:"positions")
+    }
+    var recentPaths:[String]{ defaults.stringArray(forKey:"videos") ?? [] }
+    func addRecent(_ url:URL){
+        guard !isTesting else{return}
+        let list=([url.path]+recentPaths.filter{$0 != url.path}).prefix(16)
+        defaults.set(Array(list),forKey:"videos")
+        defaults.set(url.path,forKey:"lastMovie")
+        refreshHistory()
+    }
+    func accept(_ urls:[URL]){
+        guard !isTesting else{return}
+        if !scriptReady { pending+=urls; return }
+        guard !exiting else{return}
+        if switching { pending=urls;return }
+        NSApp.activate(ignoringOtherApps:true)
+        window.makeKeyAndOrderFront(nil)
+        if urls.contains(where:{$0.scheme=="weixunreview" && $0.host=="home"}) {
+            goHome()
+            return
+        }
+        if let link=urls.first(where:{$0.scheme=="weixunreview" && $0.host=="item"}),let id=UUID(uuidString:link.lastPathComponent) {
+            Task{await openEntry(id)}
+            return
+        }
+        let folders=urls.filter{$0.isFileURL && $0.pathExtension=="review"}
+        if !folders.isEmpty {
+            Task {
+                await importRecords(folders)
+                let rest=urls.filter{$0.pathExtension != "review"}
+                if !rest.isEmpty {accept(rest)}
+            }
+            return
+        }
+        let movie=urls.first{$0.isFileURL && supportedMovies.contains($0.pathExtension.lowercased())}
+        let captions=urls.first{$0.isFileURL && supportedCaptions.contains($0.pathExtension.lowercased())}
+        if let movie,store?.movie != movie {
+            Task {await switchMovie(movie,caption:captions)}
+        } else if let captions {
+            Task {await attach(captions)}
+        } else if movie==nil {notify("请选择本地视频或 SRT、VTT 字幕")}
+    }
+    func readSRT(_ url:URL) throws -> String {
+        let size=try url.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0
+        guard size<16*1024*1024 else {throw Issue("字幕文件过大")}
+        let data=try Data(contentsOf:url)
+        guard let s=String(data:data,encoding:.utf8) ?? String(data:data,encoding:.utf16),s.contains("-->") else {throw Issue("字幕格式无效，请使用 UTF-8 的 SRT 或 VTT")}
+        return s
+    }
+    func attach(_ url:URL) async {
+        do {
+            let text=try readSRT(url)
+            guard store != nil else { srtURL=url;notify("已选择字幕，接下来请打开视频");return }
+            let n=try await js("return window.useCaptions(text)",args:["text":text]) as? Int ?? 0
+            if n>0 {srtURL=url; rememberCaption()}
+        }catch{ showError(error) }
+    }
+    func rememberCaption(){
+        guard !isTesting,let url=store?.movie else{return}
+        if let id=currentID {
+            let lib=library, sub=srtURL
+            Task {
+                try? await fileTask {
+                    var e=try lib.item(id)
+                    guard e.subtitle != sub else{return}
+                    e.subtitle=sub
+                    try lib.put(e)
+                }
+            }
+        }
+        var dict=defaults.dictionary(forKey:"captions") as? [String:String] ?? [:]
+        dict[url.path]=srtURL?.path
+        defaults.set(dict.filter{recentPaths.contains($0.key)},forKey:"captions")
+    }
+    func switchMovie(_ url:URL?,caption:URL?=nil, link:HistoryItem?=nil) async {
+        guard !switching,!exiting else{return}
+        #if REVIEW_QA
+        if let url, !url.deletingLastPathComponent().lastPathComponent.hasPrefix("review-qa-"){return}
+        #endif
+        switching=true
+        defer{
+            switching=false
+            unlock()
+            if !pending.isEmpty && !isTesting {
+                let queued=pending
+                pending=[]
+                accept(queued)
+            }
+        }
+        do {
+            try await flushPage()
+            rememberTime()
+            guard let url else {
+                film.unload()
+                project="";store=nil;srtURL=nil;currentID=nil
+                _=try await js("return window.loadProject(null)")
+                if !isTesting {defaults.removeObject(forKey:"lastMovie");defaults.removeObject(forKey:"reviewCueCount")}
+                await showHistory()
+                return
+            }
+            let info=try await MovieInfo.read(url)
+            let lib=library
+            let existing=try await fileTask{try lib.find(url)}
+            if let link,let existing,existing.id != link.id {throw Issue("所选视频已关联其他记录")}
+            let record=link ?? existing
+            if let record, link==nil, !isTesting,record.stamp != nil,!record.playable {
+                throw Issue("原路径下的视频已更换。请从首页重新关联，防止批注错位")
+            }
+            let newStore=ReviewStore(movie:url,fps:info.fps,linked:record)
+            let session=try await fileTask{try newStore.load()}
+            if let record,(!record.notes.isEmpty || record.hasDraft),!FileManager.default.fileExists(atPath:record.folder.appendingPathComponent("notes.json").path) {
+                throw Issue("原批注文件夹暂时不可用，请在首页查看保留的记录")
+            }
+            let matching=supportedCaptions.map{url.deletingPathExtension().appendingPathExtension($0)}
+            let previous=record?.subtitle ?? (defaults.dictionary(forKey:"captions")?[url.path] as? String).map{URL(fileURLWithPath:$0)}
+            let chosen=caption ?? (store==nil ? srtURL:nil) ?? previous.flatMap{FileManager.default.fileExists(atPath:$0.path) ? $0:nil} ?? matching.first{FileManager.default.fileExists(atPath:$0.path)}
+            var srt="", warning=""
+            if let chosen {do {srt=try readSRT(chosen)}catch{warning=error.localizedDescription}}
+            let last=isTesting ? 0 : record?.time ?? (defaults.dictionary(forKey:"positions")?[url.path] as? Double ?? 0)
+            let start=last < info.lastFrame-0.1 ? max(0,last):0
+            var entry=record ?? HistoryItem(store:newStore)
+            entry.video=url;entry.stamp=FileStamp.read(url);entry.removed=false
+            entry.subtitle=srt.isEmpty ? nil:chosen
+            entry.lastSeen=Date()
+            entry.duration=info.duration;entry.fps=info.fps;entry.width=info.width;entry.height=info.height
+            try entry.update(session)
+            let saved=entry
+            try await fileTask{try lib.put(saved)}
+            currentID=entry.id
+            project=UUID().uuidString
+            store=newStore
+            srtURL=srt.isEmpty ? nil:chosen
+            film.load(info,start:start)
+            let payload:[String:Any]=["id":project,"name":url.lastPathComponent,"meta":info.summary,"duration":info.duration,"fps":info.fps,
+                "ratio":Double(info.width)/Double(info.height),"srt":srt,"session":session,"position":start]
+            _=try await js("return window.loadProject(payload)",args:["payload":payload])
+            preparePoster(saved,compatibility:info.compatibility)
+            addRecent(url);rememberCaption()
+            if !isTesting {
+                let subtitleCount=(try? await js("return Number(document.getElementById('ccText').textContent.match(/[0-9]+/)?.[0] || 0)")) as? Int ?? 0
+                defaults.set(subtitleCount,forKey:"reviewCueCount")
+            }
+            if !warning.isEmpty {notify(warning)}
+            window.makeFirstResponder(web)
+        }catch{showError(error)}
+    }
+}
+
+
+extension ReviewApp {
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage, replyHandler: @escaping (Any?,String?)->Void) {
+        guard message.frameInfo.isMainFrame, let body=message.body as? [String:Any],
+              let op=body["op"] as? String, let id=body["project"] as? String else {
+            replyHandler(nil,"无效的本地操作"); return
+        }
+        let done: (Any)->Void = { replyHandler($0,nil) }
+        let fail: (Error)->Void = { replyHandler(nil,$0.localizedDescription) }
+        switch op {
+        case "ready":
+            scriptReady=true
+            if !isTesting { defaults.set(window.windowNumber,forKey:"reviewWindow") }
+            done(true)
+            #if REVIEW_QA
+            Task{await self.checkApp()}
+            #else
+            let urls=pending
+            pending=[]
+            if !urls.isEmpty {accept(urls)} else {Task{await showHistory()}}
+            #endif
+            return
+        case "open","subtitles":
+            done(true)
+            pick(captions:op=="subtitles")
+            return
+        case "library":
+            handleLibrary(body,done:done,fail:fail)
+            return
+        case "fullscreen": window.toggleFullScreen(nil);done(true);return
+        case "closeMovie":done(true);Task{await switchMovie(nil)};return
+        case "pause" where store==nil:done(0);return
+        default:break
+        }
+        guard let store, id==project else{replyHandler(nil,"视频已经切换");return}
+        switch op {
+        case "bounds":
+            if let x=body["x"] as? Double,let y=body["y"] as? Double,let w=body["w"] as? Double,let h=body["h"] as? Double {
+                let origin=web.convert(NSPoint(x:x,y:y+h),to:window.contentView)
+                let rect=NSRect(x:origin.x,y:origin.y,width:w,height:h)
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                film.display(in:rect)
+                CATransaction.commit()
+            }
+            done(true)
+        case "pause":done(film.pause())
+        case "play","speed":
+            if let r=body["rate"] as? Double, [0.5,1.0,1.5,2.0].contains(r),op=="play" || film.playing {film.play(Float(r))}
+            done(true)
+        case "seek":
+            film.seek(to:body["time"] as? Double ?? 0, preview: body["preview"] as? Bool ?? false){ t in done(t) }
+        case "save":
+            guard let raw=body["raw"] as? String else{replyHandler(nil,"批注数据不完整");return}
+            Task {
+                do {
+                    let archive=library, current=currentID, compatibility=film.alternate != nil
+                    let result=try await fileTask {
+                        let receipt=try store.save(raw,compatibility:compatibility)
+                        if let current {
+                            var item=try archive.item(current)
+                            try item.update(raw,readyShots:receipt.ids)
+                            try archive.put(item)
+                        }
+                        return receipt
+                    }
+                    done(["ids":result.ids,"missing":result.missing])
+                }catch{fail(error)}
+            }
+        case "thumbnail":
+            guard let number=body["id"] as? Int else{replyHandler(nil,"无效编号");return}
+            Task {
+                do {done(try await readPreview{try store.thumbnail(id:number)})}catch{fail(error)}
+            }
+        case "reveal":
+            NSWorkspace.shared.activateFileViewerSelecting([store.folder.appendingPathComponent("notes.json")])
+            done(true)
+        case "copy":
+            Task{
+                do{
+                    let text=try await fileTask{try store.text()}
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(text,forType:.string)
+                    done(true)
+                }catch{fail(error)}
+            }
+        case "export":
+            guard let raw=body["raw"] as? String else {replyHandler(nil,"需要批注内容");return}
+            let panel=NSOpenPanel()
+            panel.canChooseDirectories=true
+            panel.canChooseFiles=false
+            panel.canCreateDirectories=true
+            panel.prompt="导出副本"
+            panel.message="选择保存位置，将创建独立的 .review 文件夹"
+            panel.beginSheetModal(for:window){ response in
+                guard response == .OK,let url=panel.url else {done(false);return}
+                Task { @MainActor in
+                    do {
+                        let target=try await fileTask{try store.export(to:url,raw:raw)}
+                        NSWorkspace.shared.activateFileViewerSelecting([target])
+                        done(true)
+                    } catch {fail(error)}
+                }
+            }
+        default: replyHandler(nil,"未知操作")
+        }
+    }
+    func pick(captions:Bool){
+        guard !isTesting else {return}
+        let p=NSOpenPanel()
+        p.canChooseDirectories=false
+        p.allowsMultipleSelection = !captions
+        p.message=captions ? "选择 SRT 或 VTT 字幕":"选择审片视频，可同时选择一份字幕"
+        p.allowedContentTypes=(captions ? supportedCaptions:supportedMovies+supportedCaptions).compactMap { UTType(filenameExtension:$0) }
+        p.directoryURL=store?.movie.deletingLastPathComponent()
+        p.beginSheetModal(for:window){[weak self] result in if result == .OK {self?.accept(p.urls)} }
+    }
+    @objc func chooseMovie(){pick(captions:false)}
+    @objc func chooseSRT(){pick(captions:true)}
+    @objc func revealNotes(){web.evaluateJavaScript("document.getElementById('btnSaveFolder').click()")}
+    @objc func showKeys(){web.evaluateJavaScript("document.getElementById('btnKeys').click()")}
+    @objc func recentClick(_ sender:NSMenuItem){
+        if let url=sender.representedObject as? URL {accept([url])}
+    }
+    func refreshHistory(){
+        recentMenu.removeAllItems()
+        for path in recentPaths {
+            let url=URL(fileURLWithPath:path)
+            let item=recentMenu.addItem(withTitle:url.lastPathComponent,action:#selector(recentClick(_:)),keyEquivalent:"")
+            item.target=self
+            item.representedObject=url
+            item.toolTip=path
+        }
+    }
+    func setupMenus(){
+        let menu=NSMenu()
+        func group(_ title:String)->NSMenu {
+            let sub=NSMenu(title:title)
+            menu.addItem(withTitle:title,action:nil,keyEquivalent:"").submenu=sub
+            return sub
+        }
+        let a=group(appTitle)
+        a.addItem(withTitle:"关于"+appTitle,action:#selector(NSApp.orderFrontStandardAboutPanel(_:)),keyEquivalent:"")
+        a.addItem(.separator())
+        a.addItem(withTitle:"隐藏"+appTitle,action:#selector(NSApp.hide(_:)),keyEquivalent:"h")
+        a.addItem(withTitle:"退出"+appTitle,action:#selector(NSApp.terminate(_:)),keyEquivalent:"q")
+        let f=group("文件")
+        f.addItem(withTitle:"返回审片首页",action:#selector(goHome),keyEquivalent:"1").target=self
+        f.addItem(withTitle:"导入审片记录…",action:#selector(pickRecords),keyEquivalent:"i").target=self
+        f.addItem(withTitle:"打开视频…",action:#selector(chooseMovie),keyEquivalent:"o").target=self
+        f.addItem(withTitle:"挂载字幕…",action:#selector(chooseSRT),keyEquivalent:"O").target=self
+        f.addItem(withTitle:"最近审片",action:nil,keyEquivalent:"").submenu=recentMenu
+        refreshHistory()
+        f.addItem(withTitle:"保存并显示审片文件",action:#selector(revealNotes),keyEquivalent:"s").target=self
+        f.addItem(.separator())
+        f.addItem(withTitle:"关闭窗口",action:#selector(NSWindow.performClose(_:)),keyEquivalent:"w")
+        let e=group("编辑")
+        for (name,action,key) in [("撤销","undo:","z"),("重做","redo:","Z"),("剪切","cut:","x"),("复制","copy:","c"),("粘贴","paste:","v"),("全选","selectAll:","a")] {
+            e.addItem(withTitle:name,action:NSSelectorFromString(action),keyEquivalent:key)
+        }
+        let v=group("窗口")
+        v.addItem(withTitle:"最小化",action:#selector(NSWindow.performMiniaturize(_:)),keyEquivalent:"m")
+        v.addItem(withTitle:"切换全屏",action:#selector(NSWindow.toggleFullScreen(_:)),keyEquivalent:"f").keyEquivalentModifierMask=[.control,.command]
+        v.addItem(withTitle:"快捷键",action:#selector(showKeys),keyEquivalent:"?").target=self
+        NSApp.mainMenu=menu
+        NSApp.windowsMenu=v
+    }
+}
+
+MainActor.assumeIsolated {
+    let app=NSApplication.shared
+    let delegate=ReviewApp()
+    app.delegate=delegate
+    withExtendedLifetime(delegate) { app.run() }
+}
