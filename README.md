@@ -6,7 +6,7 @@
 
 ## 下载与安装
 
-**[下载微醺审片台 1.2.1 · Mac 通用版](https://github.com/weixunkkkkk/WeixunReview/releases/download/v1.2.1/WeixunReview-1.2.1-macOS-universal.dmg)**　[发布说明与 SHA-256 校验值](https://github.com/weixunkkkkk/WeixunReview/releases/tag/v1.2.1)
+**[下载微醺审片台 1.4.0 · Mac 通用版](https://github.com/weixunkkkkk/WeixunReview/releases/download/v1.4.0/WeixunReview-1.4.0-macOS-universal.dmg)**　[发布说明与 SHA-256 校验值](https://github.com/weixunkkkkk/WeixunReview/releases/tag/v1.4.0)
 
 支持 macOS 14 及以上的 Apple 芯片和 Intel Mac。双击打开 DMG，将「微醺审片台」拖到旁边的「应用程序」文件夹，推出磁盘映像后从「应用程序」启动。无需安装开发工具或单独安装 FFmpeg。
 
@@ -14,7 +14,7 @@
 
 部分 1080p H.264 MKV 在兼容播放时可能掉帧，连续播放建议使用 H.264 MP4。
 
-安装包动态链接 [FFmpeg](https://ffmpeg.org/) 9.0.3（LGPL 2.1 或更新版本）。[下载对应源码和构建脚本](https://github.com/weixunkkkkk/WeixunReview/releases/download/v1.2.1/WeixunReview-1.2.1-Source.zip)。
+安装包动态链接 [FFmpeg](https://ffmpeg.org/) 9.0.3（LGPL 2.1 或更新版本）。[下载对应源码和构建脚本](https://github.com/weixunkkkkk/WeixunReview/releases/download/v1.4.0/WeixunReview-1.4.0-Source.zip)。
 
 ## 从源码运行
 
@@ -29,6 +29,14 @@ open "$(cat build/last-0.txt)"
 ```
 
 打包脚本将界面、图标和解码组件装入 `build/` 下的新应用包，并使用本机临时签名。单独运行 `swift build` 只编译代码。要重建上方的通用安装包，请按对应源码包里的 `BUILD.md` 操作。
+
+## 首页与界面动效
+
+首次打开默认使用浅色列表。点右上角的太阳或月亮切换外观，在筛选栏右边切换列表和网格。审片中可以从「⋯」切换外观。两个偏好会分别保存在本机。
+
+- **按版本找片**　列表每行显示一个视频，点缩略图或片名打开，点批注数回看截图。切换视图时保留搜索、筛选和勾选状态。
+- **勾选删除**　勾选列表左侧或网格右上角的方框，再点顶部「删除记录」。可全选当前结果。切换筛选或搜索条件时，隐藏的记录会自动取消勾选。按 Esc 可取消选择。
+- **界面动效**　首次进入首页时，标志与记录依次展开。切换外观、筛选、回看批注和打开字幕面板时有过渡效果。可在「窗口 → 界面动效」关闭。应用也会遵循 macOS 的「减弱动态效果」设置。
 
 ## 第一次审片
 
@@ -80,6 +88,8 @@ Demo_v2.review/
 
 已有的网页审片单可用「导入记录」关联原有的 `.review` 文件夹。浏览器中仅保存在缓存、尚未导出的草稿需要从原网页保存到本地。
 
+「删除记录」从首页和「最近审片」中移除所选记录，清除对应的小图、续播位置及字幕关联，旧审片链接会失效。原视频、字幕和 `.review` 文件夹会保留。可重新导入原记录文件夹并复制新链接。如果原文件夹已丢失，请在删除前保留需要的批注摘要。
+
 「清理视频」会显示视频路径、大小和风险。核实这是可清理的审片副本，勾选并确认后，App 只把该文件移到系统废纸篓。字幕、审片记录和截图会保留。请保留工程依赖的原始素材。移入废纸篓后仍占空间，App 不自动清空废纸篓。
 
 视频离线后，点击卡片可查看原批注和截图。找到相同剪辑版本时点「重新关联」，保留原来的记录目录和链接。重新关联会比对已知时长和帧率，仍需人工确认剪辑点一致。
@@ -109,7 +119,7 @@ swift build -j 3
 python3 -B Tests/test_launcher.py
 ```
 
-在已登录图形桌面的 Mac 上运行下面两条命令，可用本地生成的测试视频和字幕检查播放、逐帧定位、区间批注、草稿恢复、一键完成与撤销、旧版核对、历史记录和兼容解码。测试使用独立应用标识和临时索引。
+在已登录图形桌面的 Mac 上运行下面两条命令，可用本地生成的测试视频和字幕检查播放、逐帧定位、区间批注、草稿恢复、一键完成与撤销、旧版核对、历史记录、兼容解码、主题和布局切换、动效关闭、单条与批量删除。测试使用独立应用标识和临时索引。
 
 ```bash
 QA_BUILD=1 Scripts/package_app.sh release

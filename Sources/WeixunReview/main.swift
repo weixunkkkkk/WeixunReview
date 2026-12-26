@@ -66,6 +66,20 @@ final class DropWebView: WKWebView {
     var srtURL:URL?
     var timerInFlight=false
     let defaults=UserDefaults.standard
+    enum Theme:String { case light,dark }
+    enum LibraryLayout:String { case list,grid }
+    var theme:Theme { Theme(rawValue:defaults.string(forKey:"reviewTheme") ?? "") ?? .light }
+    var libraryLayout:LibraryLayout { LibraryLayout(rawValue:defaults.string(forKey:"libraryLayout") ?? "") ?? .list }
+    var animationsEnabled:Bool { !defaults.bool(forKey:"disableMotion") }
+    @objc func toggleMotion(_ item:NSMenuItem) {
+        let enabled = !animationsEnabled
+        defaults.set(!enabled,forKey:"disableMotion")
+        item.state=enabled ? .on:.off
+        web.callAsyncJavaScript("window.reviewMotion?.setEnabled(enabled)",arguments:["enabled":enabled],in:nil,in:.page,completionHandler:nil)
+    }
+    func applyTheme() {
+        NSApp.appearance=NSAppearance(named:theme == .light ? .aqua:.darkAqua)
+    }
     var recentMenu=NSMenu()
     weak var trashButton:NSButton?
     var isTesting:Bool {
@@ -77,7 +91,7 @@ final class DropWebView: WKWebView {
     }
     func applicationDidFinishLaunching(_ notification:Notification){
         NSApp.setActivationPolicy(.regular)
-        NSApp.appearance=NSAppearance(named:.darkAqua)
+        applyTheme()
         setupMenus()
         let screen=NSScreen.main?.visibleFrame ?? NSRect(x:0,y:0,width:1440,height:900)
         let w=min(1580,max(900,screen.width-54))
@@ -92,6 +106,7 @@ final class DropWebView: WKWebView {
         window.delegate=self
         window.isReleasedWhenClosed=false
         window.center()
+        // This surface shows through the transparent player around the movie.
         window.backgroundColor=NSColor(srgbRed:0.047,green:0.047,blue:0.063,alpha:1)
         window.collectionBehavior.insert(.fullScreenPrimary)
         if !isTesting {window.setFrameAutosaveName("ReviewWindow")}
@@ -136,7 +151,15 @@ final class DropWebView: WKWebView {
             let page=try String(contentsOf:dir.appendingPathComponent("index.html"),encoding:.utf8)
             let js=try String(contentsOf:dir.appendingPathComponent("review.js"),encoding:.utf8)
             let home=try String(contentsOf:dir.appendingPathComponent("library.js"),encoding:.utf8)
-            web.loadHTMLString(page.replacingOccurrences(of:"/*REVIEW_SCRIPT*/",with:js+"\n"+home),baseURL:nil)
+            let motion=try String(contentsOf:dir.appendingPathComponent("motion.js"),encoding:.utf8)
+            let style=try String(contentsOf:dir.appendingPathComponent("motion.css"),encoding:.utf8)
+            // WKWebView is ephemeral. Restore the two validated settings before first paint.
+            let html=page.replacingOccurrences(of:"__THEME__",with:theme.rawValue)
+                         .replacingOccurrences(of:"__LAYOUT__",with:libraryLayout.rawValue)
+                         .replacingOccurrences(of:"__MOTION__",with:animationsEnabled ? "on":"off")
+                         .replacingOccurrences(of:"/*MOTION_STYLE*/",with:style)
+                         .replacingOccurrences(of:"/*REVIEW_SCRIPT*/",with:[motion,js,home].joined(separator:"\n"))
+            web.loadHTMLString(html,baseURL:nil)
         } catch { showError(error) }
     }
     func webView(_ webView:WKWebView,decidePolicyFor action:WKNavigationAction,decisionHandler:@escaping(WKNavigationActionPolicy)->Void) {
@@ -169,8 +192,8 @@ final class DropWebView: WKWebView {
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication)->Bool {false}
     func applicationShouldTerminate(_ sender:NSApplication)->NSApplication.TerminateReply {
-        guard scriptReady, store != nil else {return .terminateNow}
         if switching || exiting {return .terminateCancel}
+        guard scriptReady, store != nil else {return .terminateNow}
         exiting=true
         Task {
             do {
@@ -301,6 +324,14 @@ final class DropWebView: WKWebView {
         dict[url.path]=srtURL?.path
         defaults.set(dict.filter{recentPaths.contains($0.key)},forKey:"captions")
     }
+    func finishSwitch(){
+        switching=false
+        if !pending.isEmpty && !isTesting {
+            let queued=pending
+            pending=[]
+            accept(queued)
+        }
+    }
     func switchMovie(_ url:URL?,caption:URL?=nil, link:HistoryItem?=nil) async {
         guard !switching,!exiting else{return}
         #if REVIEW_QA
@@ -308,13 +339,8 @@ final class DropWebView: WKWebView {
         #endif
         switching=true
         defer{
-            switching=false
             unlock()
-            if !pending.isEmpty && !isTesting {
-                let queued=pending
-                pending=[]
-                accept(queued)
-            }
+            finishSwitch()
         }
         do {
             try await flushPage()
@@ -399,6 +425,18 @@ extension ReviewApp {
             pending=[]
             if !urls.isEmpty {accept(urls)} else {Task{await showHistory()}}
             #endif
+            return
+        case "display":
+            guard let value=body["value"] as? String else {replyHandler(nil,"缺少显示设置");return}
+            switch body["key"] as? String {
+            case "theme" where Theme(rawValue:value) != nil:
+                defaults.set(value,forKey:"reviewTheme")
+                applyTheme()
+            case "layout" where LibraryLayout(rawValue:value) != nil:
+                defaults.set(value,forKey:"libraryLayout")
+            default:replyHandler(nil,"无效的显示设置");return
+            }
+            done(true)
             return
         case "open","subtitles":
             done(true)
@@ -575,6 +613,10 @@ extension ReviewApp {
         }
         e.addItem(withTitle:"字幕稿检索",action:#selector(findCaption),keyEquivalent:"f").target=self
         let v=group("窗口")
+        let effects=v.addItem(withTitle:"界面动效",action:#selector(toggleMotion(_:)),keyEquivalent:"")
+        effects.target=self
+        effects.state=animationsEnabled ? .on:.off
+        v.addItem(.separator())
         v.addItem(withTitle:"最小化",action:#selector(NSWindow.performMiniaturize(_:)),keyEquivalent:"m")
         v.addItem(withTitle:"切换全屏",action:#selector(NSWindow.toggleFullScreen(_:)),keyEquivalent:"f").keyEquivalentModifierMask=[.control,.command]
         v.addItem(withTitle:"快捷键",action:#selector(showKeys),keyEquivalent:"?").target=self

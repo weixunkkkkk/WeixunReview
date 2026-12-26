@@ -106,15 +106,19 @@ public final class ReviewLibrary {
     public let root:URL
     private var file:URL { root.appendingPathComponent("history.json") }
     private var index=[HistoryItem]()
+    private var indexStamp:FileStamp?
     private var loaded=false
     public init(root:URL) {self.root=root}
     private func open() throws {
         if loaded{return}
         if FileManager.default.fileExists(atPath:file.path){
+            guard let stamp=FileStamp.read(file) else{throw Issue("历史索引文件类型异常，已停止读取")}
             let data=try Data(contentsOf:file)
-            index=try JSONDecoder().decode([HistoryItem].self,from:data)
-            guard index.allSatisfy({$0.video.isFileURL && $0.folder.isFileURL && $0.folder.pathExtension=="review"}),
-                  Set(index.map(\.id)).count==index.count else{throw Issue("历史索引格式异常，保留了原文件")}
+            let records=try JSONDecoder().decode([HistoryItem].self,from:data)
+            guard records.allSatisfy({$0.video.isFileURL && $0.folder.isFileURL && $0.folder.pathExtension=="review"}),
+                  Set(records.map(\.id)).count==records.count else{throw Issue("历史索引格式异常，保留了原文件")}
+            index=records
+            indexStamp=stamp
         }
         loaded=true
     }
@@ -138,9 +142,42 @@ public final class ReviewLibrary {
         else { throw Issue("这个文件夹已关联其他审片记录，请从首页打开原记录") }
         next.append(item)
         try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+        try commit(next)
+    }
+    public func verifyIndexUnchanged() throws {
+        try open()
+        guard FileStamp.read(file)==indexStamp else{throw Issue("历史索引已变化，请重新启动审片台后再试")}
+    }
+    private func commit(_ next:[HistoryItem])throws{
         let data=try JSONEncoder().encode(next)
+        try verifyIndexUnchanged()
         try data.write(to:file,options:.atomic)
         index=next
+        indexStamp=FileStamp.read(file)
+    }
+    /// Forget only the selected index entries. No source path is opened, even for offline records.
+    public func removeRecords(_ ids:Set<UUID>) throws -> [HistoryItem] {
+        guard !ids.isEmpty else{throw Issue("请先选择审片记录")}
+        guard (try? FileManager.default.destinationOfSymbolicLink(atPath:root.path)) == nil else {
+            throw Issue("历史索引目录为符号链接，已取消删除")
+        }
+        try open()
+        let removed=index.filter{ids.contains($0.id)}
+        guard indexStamp != nil, removed.count==ids.count else{throw Issue("部分审片记录已不存在，请重新选择")}
+        try commit(index.filter{!ids.contains($0.id)})
+        for entry in removed {discardPoster(entry.id)}
+        return removed
+    }
+    // A slow preview job can finish after a record is removed. Call on the storage queue.
+    public func discardPosterIfRemoved(_ id:UUID) throws {
+        try open()
+        guard !index.contains(where:{$0.id==id}), let indexStamp, indexStamp==FileStamp.read(file) else{return}
+        discardPoster(id)
+    }
+    private func discardPoster(_ id:UUID) {
+        let poster=root.appendingPathComponent(id.uuidString+".jpg")
+        // Never recursively remove a directory, or follow a link to a different file.
+        if FileStamp.read(poster) != nil { _=Darwin.unlink(poster.path) }
     }
     public func importFolder(_ path:URL) throws -> HistoryItem {
         let dir=path.standardizedFileURL

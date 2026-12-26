@@ -45,6 +45,11 @@ extension ReviewApp {
     }
     func checkApp() async {
         do {
+            if let mode=ProcessInfo.processInfo.environment["REVIEW_DISPLAY"] {
+                try await checkDisplay(restore:mode=="restore")
+                qaLog("QA COMPLETE")
+                exit(0)
+            }
             if let input=ProcessInfo.processInfo.environment["REVIEW_FORMATS"] {
                 try await validateFormats(input)
                 qaLog("QA COMPLETE")
@@ -181,6 +186,7 @@ extension ReviewApp {
             try await waitForPage("document.querySelectorAll('.note-card:not([hidden])').length===1")
             await switchMovie(nil)
             await delay(700)
+            try await waitForMotionCleanup()
             try require(film.player.currentItem==nil && store==nil,"video retained")
             qaLog("PASS release player, final app footprint MiB \(footprint())")
             if ProcessInfo.processInfo.environment["REVIEW_LONG_RUN"]=="1" {
@@ -248,6 +254,204 @@ extension ReviewApp {
             qaLog("State \(String(describing:d))")
             exit(2)
         }
+    }
+    private func waitForMotionCleanup() async throws {
+        try await waitForPage("window.reviewMotion.settled && !document.querySelector('.fx-burst, .fx-mirror, .fx-liquid') && document.documentElement.dataset.palette===document.documentElement.dataset.theme")
+    }
+    private func checkDisplayMotion() async throws {
+        guard let menu=NSApp.windowsMenu?.item(withTitle:"界面动效") else {throw Issue("missing motion menu")}
+        if !animationsEnabled {toggleMotion(menu)}
+        try await waitForPage("document.documentElement.dataset.motion==='on'")
+        _=try await probe("""
+        const fx=window.reviewMotion;
+        if(typeof fx?.enabled!=='boolean') throw Error('motion preference unavailable');
+        window.initialMotion=fx.enabled;
+        window.motionErrors=[];
+        window.addEventListener('unhandledrejection',e=>motionErrors.push(String(e.reason)));
+        for(const value of ['dark','grid','light','list','dark','grid']){
+          pickDisplay(value);
+          const key=value==='dark'||value==='light'?'theme':'layout';
+          const selected=library.querySelector('[data-setting="'+key+'"] button[aria-pressed=true]');
+          if(document.documentElement.dataset[key]!==value || selected?.value!==value)
+            throw Error('delayed display change: '+value);
+        }
+        if(fx.enabled && !document.hidden && (!library.querySelector('.fx-liquid') || !document.querySelector('.fx-mirror')))
+          throw Error('missing theme or layout transition');
+        """)
+        await delay(150)
+        try await waitForMotionCleanup()
+        try require(theme == .dark && libraryLayout == .grid && NSApp.appearance?.name == .darkAqua,"rapid display changes")
+        toggleMotion(menu)
+        try require(!animationsEnabled && menu.state == .off,"disabled menu state")
+        try await waitForPage("document.documentElement.dataset.motion==='off'")
+        _=try await probe("""
+        const fx=window.reviewMotion;
+        if(motionErrors.length) throw Error(motionErrors.join(', '));
+        pickDisplay('light');pickDisplay('list');
+        const box=library.querySelector('.record-check');
+        box.click();
+        if(fx.enabled || !box.checked || selectionBar.hidden ||
+           !document.documentElement.matches('[data-theme=light][data-layout=list]') ||
+           !fx.settled || document.querySelector('.fx-burst, .fx-mirror, .fx-liquid')) throw Error('disabled motion');
+        box.click();
+        if(!selectionBar.hidden) throw Error('deselect with motion disabled');
+        """)
+        toggleMotion(menu)
+        try require(animationsEnabled && menu.state == .on,"enabled menu state")
+        try await waitForPage("document.documentElement.dataset.motion==='on' && window.reviewMotion.enabled===initialMotion")
+        await delay(150)
+        try await waitForMotionCleanup()
+        try require(theme == .light && libraryLayout == .list && NSApp.appearance?.name == .aqua,"display with motion disabled")
+        qaLog("PASS rapid display changes, selection with motion disabled, no transient overlays left")
+    }
+    // Use the QA bundle's own preferences and temporary index, even on the second launch.
+    private func checkDisplay(restore:Bool) async throws {
+        await showHistory()
+        if restore {
+            try require(theme == .dark && libraryLayout == .grid,"preferences lost on relaunch")
+            try await waitForPage("document.documentElement.matches('[data-theme=dark][data-layout=grid]') && document.querySelector('.blank-library')")
+            _=try await probe("document.querySelector('[value=light]').click();document.querySelector('[value=list]').click()")
+            await delay(250)
+            try require(theme == .light && libraryLayout == .list,"reset QA preferences")
+            qaLog("PASS restored dark/grid after relaunch, empty library, reset to light/list")
+            return
+        }
+        guard let source=ProcessInfo.processInfo.environment["REVIEW_SOURCE"] else {throw Issue("Set REVIEW_SOURCE")}
+        let dir=FileManager.default.temporaryDirectory.appendingPathComponent("review-qa-"+UUID().uuidString,isDirectory:true)
+        try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:false)
+        qaLog("QA root "+dir.path)
+        let url=dir.appendingPathComponent("样片_Demo.mp4")
+        try FileManager.default.copyItem(at:URL(fileURLWithPath:source),to:url)
+        film.player.isMuted=true
+        _=try await probe("""
+        window.pickDisplay=value=>library.querySelector('.display-switch button[value="'+value+'"]').click();
+        pickDisplay('light');pickDisplay('list');
+        """)
+        await switchMovie(url)
+        try await waitForPage("!videoBox.hidden && !videoBox.classList.contains('hidden') && !document.querySelector('.shell').inert")
+        _=try await probe("btnMore.click();btnTheme.click()")
+        await delay(200)
+        try require(theme == .dark && NSApp.appearance?.name == .darkAqua,"player appearance")
+        try await waitForPage("getComputedStyle(videoBox).backgroundColor==='rgba(0, 0, 0, 0)'")
+        _=try await probe("btnMore.click();btnTheme.click()")
+        await switchMovie(nil)
+        try await waitForPage("document.querySelector('.lib-visual img')?.naturalWidth>0")
+        let lib=library
+        guard let item=try await fileTask({try lib.items().first}) else {throw Issue("missing QA item")}
+        let index=FileStamp.read(library.root.appendingPathComponent("history.json"))
+        _=try await js("""
+        showLibrary([row,...Array.from({length:10},(_,i)=>({...row,id:'fixture'+i,
+          name:'测试片_V'+i+'_'+(i===0?'超长片名'.repeat(18):'场景测试')+'.mp4',
+          live:i%4<2,removed:i%4===2,time:row.duration/2,height:2160,pending:i===0?2:0,total:i%3===0?3:0,draft:i===1}))]);
+        """,args:["row":item.payload()])
+        try await waitForPage("document.querySelector('.lib-visual img')?.naturalWidth>0")
+        try await checkDisplayMotion()
+        for (width,height) in [(1458,800),(880,540)] {
+            window.setContentSize(NSSize(width:width,height:height))
+            for mode in ["list","grid"] {
+                _=try await probe("pickDisplay('\(mode)')")
+                await delay(220)
+                try await waitForMotionCleanup()
+                try await pagePicture(dir.appendingPathComponent("\(mode)-\(width).png"))
+                _=try await probe("""
+                const cards=document.querySelectorAll('.lib-card'),first=cards[0],second=cards[1];
+                const scroll=document.querySelector('.library-scroll');
+                if(scroll.scrollWidth>scroll.clientWidth || cards.length!==11 ||
+                  (second.offsetTop>first.offsetTop)!==('\(mode)'==='list') ||
+                  [...cards].some(c=>c.scrollWidth>c.clientWidth+1 || c.querySelector('.lib-actions').getBoundingClientRect().right>c.getBoundingClientRect().right))
+                  throw Error('record layout \(mode) \(width)');
+                """)
+            }
+        }
+        _=try await probe("""
+        const click=mode=>document.querySelector('[data-mode='+mode+']').click();
+        click('gone');if(recCount.textContent!=='2') throw Error('gone');
+        click('missing');if(recCount.textContent!=='2') throw Error('missing');
+        click('pending');const search=document.querySelector('.lib-find input');
+        search.value='v0';search.dispatchEvent(new Event('input'));
+        const card=document.querySelector('.lib-card');
+        pickDisplay('list');pickDisplay('dark');
+        if(recCount.textContent!=='1'||card!==document.querySelector('.lib-card')||search.value!=='v0') throw Error('filter lost');
+        search.value='';search.dispatchEvent(new Event('input'));click('all');
+        """)
+        await delay(250)
+        try await waitForMotionCleanup()
+        try await pagePicture(dir.appendingPathComponent("dark-list.png"))
+        try require(index==FileStamp.read(library.root.appendingPathComponent("history.json")),"display rewrote history")
+        _=try await probe("document.querySelector('.lib-notes').click()")
+        try await waitForPage("document.getElementById('recordPage') && document.querySelector('.archive-shot')")
+        _=try await probe("document.querySelector('.lib-back').click()")
+        try await waitForPage("document.querySelector('.lib-card img')?.naturalWidth>0")
+        _=try await probe("document.querySelector('.lib-name').click()")
+        try await waitForPage("library.hidden && !videoBox.classList.contains('hidden') && !document.querySelector('.shell').inert")
+        await switchMovie(nil)
+        try await checkRecordSelection(dir,item)
+        _=try await probe("pickDisplay('dark');pickDisplay('grid')")
+        await delay(300)
+        try await waitForMotionCleanup()
+        try require(theme == .dark && libraryLayout == .grid,"save display preferences")
+        qaLog("PASS both layouts, both themes, filters, compact window, cover, notes, title, unchanged index")
+    }
+    private func checkRecordSelection(_ dir:URL,_ item:HistoryItem) async throws {
+        let lib=library
+        let keep=HistoryItem(store:ReviewStore(movie:dir.appendingPathComponent("保留.mov"),fps:30))
+        let offline=HistoryItem(store:ReviewStore(movie:dir.appendingPathComponent("离线样片.mov"),fps:30))
+        try await fileTask {try lib.put(offline);try lib.put(keep)}
+        let original=FileStamp.read(item.video), index=lib.root.appendingPathComponent("history.json")
+        let before=FileStamp.read(index)
+        defaults.set([keep.video.path,item.video.path],forKey:"videos")
+        await showHistory()
+        func answer(_ title:String) async throws {
+            _=try await probe("document.querySelector('.delete-records').click()")
+            for _ in 0..<60 {
+                if let sheet=window.attachedSheet,let content=sheet.contentView {
+                    func find(_ v:NSView)->NSButton? {
+                        if let b=v as? NSButton,b.title==title {return b}
+                        for child in v.subviews { if let b=find(child){return b} }
+                        return nil
+                    }
+                    if let b=find(content) {
+                        try require(switching && applicationShouldTerminate(NSApp) == .terminateCancel,"quit during record change")
+                        b.performClick(nil)
+                        try await waitForPage("!document.querySelector('.delete-records').disabled")
+                        return
+                    }
+                }
+                await delay(65)
+            }
+            throw Issue("QA confirmation button missing")
+        }
+        _=try await probe("""
+        window.queryRecords=value=>{const field=document.querySelector('.lib-find input');field.value=value;field.dispatchEvent(new Event('input'))};
+        document.querySelector('.record-check').click();
+        if(selectionBar.hidden || !checkAll.indeterminate || library.hidden)throw Error('checkbox opened a video');
+        checkAll.click();if(!checkAll.checked || selectionCount.textContent!=='已选 3 条')throw Error('select all');
+        queryRecords('样片');pickDisplay('grid');
+        if(selectionCount.textContent!=='已选 2 条'||!checkAll.checked)throw Error('invisible selection');
+        """)
+        await delay(220)
+        try await waitForMotionCleanup()
+        try await pagePicture(dir.appendingPathComponent("select-grid.png"))
+        try await answer("取消")
+        try require(before==FileStamp.read(index) && recentPaths.count==2,"cancel removed history")
+        _=try await probe("""
+        pickDisplay('light');pickDisplay('list');queryRecords('');
+        if(selectionCount.textContent!=='已选 2 条'||!checkAll.indeterminate)throw Error('selection changed');
+        document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+        if(!selectionBar.hidden||document.querySelector('.record-check:checked'))throw Error('escape');
+        queryRecords('样片');document.querySelector('.record-check').click();checkAll.click();
+        """)
+        await delay(200)
+        try await waitForMotionCleanup()
+        try await pagePicture(dir.appendingPathComponent("select-list.png"))
+        try await answer("删除记录")
+        try await waitForPage("selectionBar.hidden && recCount.textContent==='0' && document.querySelector('.blank-library')")
+        let remaining=try ReviewLibrary(root:lib.root).items()
+        try require(remaining.map(\.id)==[keep.id] && recentPaths==[keep.video.path] && original != nil && FileStamp.read(item.video)==original,"wrong removal scope")
+        _=try await probe("queryRecords('');pickDisplay('grid');document.querySelector('.record-check').click()")
+        try await answer("删除记录")
+        try require(try ReviewLibrary(root:lib.root).items().isEmpty && recentPaths.isEmpty,"single removal")
+        qaLog("PASS real confirmation cancel, select all, filter isolation, Escape, batch and single deletion, recent menu, original movie retained")
     }
     private func checkInteractions(_ source:URL,_ dir:URL,old:HistoryItem) async throws {
         let cut=dir.appendingPathComponent("Interaction-V2.mp4")
@@ -404,6 +608,7 @@ extension ReviewApp {
         qaLog("PASS read-only comparison, verification persistence, close to home, narrow overlay, pen lock and 3x resume")
     }
     func pagePicture(_ url:URL) async throws {
+        if url.lastPathComponent != "timeout.png" {try await waitForMotionCleanup()}
         let options=WKSnapshotConfiguration()
         options.snapshotWidth=NSNumber(value: min(web.frame.width,1350))
         let snap=try await web.takeSnapshot(configuration:options)

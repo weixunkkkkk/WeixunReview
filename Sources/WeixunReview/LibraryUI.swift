@@ -58,9 +58,11 @@ extension ReviewApp {
     }
 
     func preparePoster(_ item:HistoryItem, compatibility:Bool=false) {
-        let root=library.root
+        let lib=library, root=lib.root
         Task { [weak self] in
             try? await readPreview { try ReviewLibrary.preparePoster(item,root:root,compatibility:compatibility) }
+            // A record can be removed while its first frame is being decoded.
+            try? await fileTask { try lib.discardPosterIfRemoved(item.id) }
             if let self, self.store==nil {
                 self.web.callAsyncJavaScript("window.updateCover(id)",arguments:["id":item.id.uuidString],in:nil,in:.page,completionHandler:nil)
             }
@@ -124,6 +126,16 @@ extension ReviewApp {
         if action=="home" {done(true);goHome();return}
         if action=="import" {done(true);pickRecords();return}
         if action=="list" {done(true);Task{await showHistory()};return}
+        if action=="deleteRecords" {
+            guard let raw=body["ids"] as? [String],!raw.isEmpty else {fail(Issue("请先勾选要删除的记录"));return}
+            let ids=Set(raw.compactMap(UUID.init(uuidString:)))
+            guard ids.count==raw.count else {fail(Issue("选择的记录无效，请重新选择"));return}
+            Task {
+                do {done(try await self.deleteRecords(ids))}
+                catch {fail(error)}
+            }
+            return
+        }
         guard store==nil, let raw=body["id"] as? String, let id=UUID(uuidString:raw) else{
             fail(Issue("请先返回首页"));return
         }
@@ -171,6 +183,41 @@ extension ReviewApp {
                 }
             }catch{fail(error)}
         }
+    }
+    // Removing a library entry is independent of the separate movie-to-Trash flow.
+    private func deleteRecords(_ ids:Set<UUID>) async throws -> Bool {
+        guard store==nil,!switching,!exiting,window.attachedSheet==nil else {throw Issue("请先返回审片首页")}
+        switching=true
+        defer { finishSwitch() }
+        let lib=library
+        let rows=try await fileTask {try lib.items().filter{ids.contains($0.id)}}
+        guard rows.count==ids.count else {throw Issue("记录已变化，请重新选择")}
+        let alert=NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText="删除选中的 \(rows.count) 条审片记录？"
+        let names=rows.prefix(3).map(\.name).joined(separator:"\n")+(rows.count>3 ? "\n……等 \(rows.count) 条":"")
+        alert.informativeText=names+"\n\n将从首页和「最近审片」移除，原审片链接会失效。视频、字幕和 .review 文件夹中的批注与截图都会保留。"
+        if rows.contains(where:{!$0.notes.isEmpty || $0.hasDraft}) {
+            alert.informativeText+="\n\n如果原 .review 文件夹已丢失，删除后无法再查看本机保存的批注摘要。"
+        }
+        alert.addButton(withTitle:"取消")
+        alert.addButton(withTitle:"删除记录").hasDestructiveAction=true
+        guard await alert.beginSheetModal(for:window) == .alertSecondButtonReturn else {return false}
+        guard store==nil,!exiting else {throw Issue("审片状态已变化，请重新选择")}
+        let paths=try await fileTask {
+            let current=try lib.items()
+            let removed=try lib.removeRecords(ids)
+            let remaining=current.filter{!ids.contains($0.id)}.map{$0.video.path}
+            return Set(removed.map{$0.video.path}).subtracting(remaining)
+        }
+        defaults.set(recentPaths.filter{!paths.contains($0)},forKey:"videos")
+        for key in ["positions","captions"] {
+            if let values=defaults.dictionary(forKey:key) {
+                defaults.set(values.filter{!paths.contains($0.key)},forKey:key)
+            }
+        }
+        refreshHistory()
+        return true
     }
     func relink(_ item:HistoryItem){
         guard !isTesting else{return}
@@ -229,6 +276,7 @@ extension ReviewApp {
                         guard fresh.video==item.video, fresh.stamp==stamp else {throw Issue("关联已变更，请重新核对文件")}
                         try fresh.verifyForTrash()
                         guard FileStamp.read(fresh.video)==stamp else{throw Issue("文件已变更，已取消清理")}
+                        try lib.verifyIndexUnchanged()
                         try FileManager.default.trashItem(at:fresh.video,resultingItemURL:nil)
                         fresh.removed=true
                         try lib.put(fresh)

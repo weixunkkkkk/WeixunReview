@@ -76,12 +76,93 @@ final class ReviewCoreTests {
         check(before.hasPrefix("data:image/jpeg;base64,"))
         let image=NSBitmapImageRep(data:Data(base64Encoded:String(before.split(separator:",").last!))!)
         check(image?.pixelsWide==440)
+        let second=ReviewLibrary(root:dest)
+        _=try second.removeRecords([row.id])
+        try ReviewLibrary.preparePoster(row,root:dest)
+        try second.discardPosterIfRemoved(row.id)
+        check(ReviewLibrary.cachedPoster(row,root:dest).isEmpty)
+        check(try Data(contentsOf:shots.appendingPathComponent("4.jpg"))==jpeg)
+        try second.put(row)
+        try ReviewLibrary.preparePoster(row,root:dest)
+        try second.discardPosterIfRemoved(row.id)
         try FileManager.default.moveItem(at:src,to:root.appendingPathComponent("away.mp4"))
         try FileManager.default.moveItem(at:store.folder,to:root.appendingPathComponent("away.review"))
         let offline=try ReviewLibrary(root:dest).item(row.id)
         check(!offline.playable && offline.notes.count==1)
         check(ReviewLibrary.cachedPoster(offline,root:dest)==before)
         check(try FileManager.default.contentsOfDirectory(atPath:dest.path).sorted()==[row.id.uuidString+".jpg","history.json"].sorted())
+    }
+    func testRemoveRecords() throws {
+        let root=try folder(), fm=FileManager.default
+        let index=root.appendingPathComponent("library")
+        let lib=ReviewLibrary(root:index)
+        let movie=root.appendingPathComponent("样片.mp4"), subtitle=root.appendingPathComponent("样片.srt")
+        try Data("movie".utf8).write(to:movie)
+        try Data("caption".utf8).write(to:subtitle)
+        let store=ReviewStore(movie:movie,fps:30)
+        _=try store.load()
+        _=try store.save(sample)
+        try store.saveDraftOnly(draft)
+        var live=try lib.importFolder(store.folder)
+        live.subtitle=subtitle
+        try lib.put(live)
+        let originals=[movie,subtitle]+["notes.json","REVIEW.md",".weixun-state.json"].map{store.folder.appendingPathComponent($0)}
+        let stamps=originals.map(FileStamp.read)
+        check(!stamps.contains(nil))
+        func add(_ title:String) throws -> HistoryItem {
+            let entry=HistoryItem(store:ReviewStore(movie:root.appendingPathComponent(title),fps:30))
+            try lib.put(entry)
+            return entry
+        }
+        let offline=try add("离线.mov"), other=try add("旧版.mov"), keep=try add("保留.mov")
+        func poster(_ row:HistoryItem)->URL {index.appendingPathComponent(row.id.uuidString+".jpg")}
+        try Data("poster".utf8).write(to:poster(live))
+        try Data("keep".utf8).write(to:poster(keep))
+        try fm.createSymbolicLink(at:poster(offline),withDestinationURL:movie)
+        let nested=poster(other).appendingPathComponent("preserve")
+        try fm.createDirectory(at:poster(other),withIntermediateDirectories:false)
+        try Data("nested".utf8).write(to:nested)
+        let ids:Set<UUID>=[live.id,offline.id,other.id]
+        let removed=try lib.removeRecords(ids)
+        check(Set(removed.map(\.id))==ids)
+        check(try lib.items().map(\.id)==[keep.id])
+        check(try ReviewLibrary(root:index).items().map(\.id)==[keep.id])
+        check(!fm.fileExists(atPath:poster(live).path))
+        check(try fm.destinationOfSymbolicLink(atPath:poster(offline).path)==movie.path)
+        check(try Data(contentsOf:nested)==Data("nested".utf8))
+        check(try Data(contentsOf:poster(keep))==Data("keep".utf8))
+        check(originals.map(FileStamp.read)==stamps)
+        let restored=try lib.importFolder(store.folder)
+        check(restored.id != live.id && restored.notes.count==1 && restored.hasDraft)
+    }
+    func testRemoveRecordsFailure() throws {
+        let root=try folder(), fm=FileManager.default
+        let index=root.appendingPathComponent("library")
+        let lib=ReviewLibrary(root:index)
+        let entry=HistoryItem(store:ReviewStore(movie:root.appendingPathComponent("原片.mp4"),fps:30))
+        try lib.put(entry)
+        let file=index.appendingPathComponent("history.json")
+        let poster=index.appendingPathComponent(entry.id.uuidString+".jpg")
+        try Data("poster".utf8).write(to:poster)
+        let before=[file,poster].map(FileStamp.read)
+        expectFailure {try lib.removeRecords([])}
+        expectFailure {try lib.removeRecords([entry.id,UUID()])}
+        if geteuid() != 0 {
+            try fm.setAttributes([.posixPermissions:0o500],ofItemAtPath:index.path)
+            defer {try? fm.setAttributes([.posixPermissions:0o700],ofItemAtPath:index.path)}
+            expectFailure {try lib.removeRecords([entry.id])}
+        }
+        check([file,poster].map(FileStamp.read)==before)
+        check(try lib.item(entry.id).id==entry.id)
+        let concurrent=ReviewLibrary(root:index)
+        try concurrent.put(HistoryItem(store:ReviewStore(movie:root.appendingPathComponent("新片.mp4"),fps:30)))
+        let changed=[file,poster].map(FileStamp.read)
+        expectFailure {try lib.verifyIndexUnchanged()}
+        try concurrent.verifyIndexUnchanged()
+        expectFailure {try lib.removeRecords([entry.id])}
+        check([file,poster].map(FileStamp.read)==changed)
+        check(try lib.item(entry.id).id==entry.id)
+        check(try ReviewLibrary(root:index).items().count==2)
     }
     func testMissingNotesPreventsTrash() throws {
         let root=try folder()
@@ -280,10 +361,12 @@ final class ReviewCoreTests {
         try suite.testLibraryAndIdentity()
         try suite.testMissingNotesPreventsTrash()
         try suite.testCachedPosterOffline()
+        try suite.testRemoveRecords()
+        try suite.testRemoveRecordsFailure()
         try suite.testDraftOnly()
         try suite.testRangeCompatibility()
         try suite.testRefreshShots()
         try suite.testReadOnlyComparison()
-        print("PASS 11 storage tests: 7 original + draft-only, ranges, shot refresh, read-only comparison")
+        print("PASS 13 storage tests including record removal and failed writes")
     }
 }

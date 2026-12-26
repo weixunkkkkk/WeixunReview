@@ -2,9 +2,15 @@
   "use strict";
   const $=id=>document.getElementById(id);
   const canvas=$('library'),shell=document.querySelector('.shell');
+  const fx=window.reviewMotion;
+  let firstPaint=true;
   const lib=(action,id="",props={})=>window.webkit.messageHandlers.review.postMessage({op:"library",project:"",action,id,...props});
   const invoke=(...a)=>lib(...a).catch(e=>window.appToast(e.message||String(e),3500));
   const symbol={
+    sun:"M16.5 12a4.5 4.5 0 1 1-9 0 4.5 4.5 0 1 1 9 0ZM12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5",
+    moon:"M20.9 14.4A9.2 9.2 0 0 1 9.6 3.1a9.2 9.2 0 1 0 11.3 11.3Z",
+    list:"M3 5h3v3H3ZM3 11h3v3H3ZM3 17h3v3H3ZM10 6.5h11m-11 6h11m-11 6h11",
+    grid:"M3 3h7v7H3ZM14 3h7v7h-7ZM3 14h7v7H3ZM14 14h7v7h-7Z",
     home:"M3 10 12 3 21 10v10H14v-7h-4v7H3Z",
     link:"M9 15 15 9M7 11l-2 2a4.25 4.25 0 0 0 6 6l2-2M11 7l2-2a4.25 4.25 0 1 1 6 6l-2 2",
     search:"M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0ZM15 15l6 6",
@@ -37,22 +43,74 @@
     return node;
   }
   const openVideo=()=>$("btnOpenVideo").click();
+  const display=document.documentElement.dataset;
+  function choose(key,value){
+    if(display[key]===value)return;
+    const group=document.querySelector('[data-setting="'+key+'"]');
+    fx.liquid(group?.querySelector('[aria-pressed=true]'),group?.querySelector('[value="'+value+'"]'));
+    if(key==="layout")fx.layout(()=>{display.layout=value});
+    else display.theme=value;
+    document.querySelectorAll('[data-setting="'+key+'"] button').forEach(b=>{
+      b.setAttribute("aria-pressed",String(b.value===value));
+    });
+    if(key==="theme"){
+      updateThemeAction();
+      fx.mirror();
+    }
+    window.webkit.messageHandlers.review.postMessage({op:"display",project:"",key,value})
+      .catch(e=>window.appToast(e.message||String(e),3500));
+  }
+  function choices(key,label,options){
+    const group=el("div","display-switch");
+    group.dataset.setting=key;
+    group.setAttribute("role","group");
+    group.setAttribute("aria-label",label);
+    for(const [value,name,sym] of options){
+      const b=button(key==="theme"?"":name,sym,()=>choose(key,value),"",name+label);
+      b.value=value;
+      b.setAttribute("aria-pressed",String(display[key]===value));
+      group.append(b);
+    }
+    return group;
+  }
+  function appearance(){
+    return choices("theme","外观",[["light","浅色","sun"],["dark","深色","moon"]]);
+  }
+  const themeAction=el("button");
+  themeAction.id="btnTheme";
+  function updateThemeAction(){
+    const light=display.theme==="light";
+    themeAction.replaceChildren(icon(light?"moon":"sun"),light?"切换到深色外观":"切换到浅色外观");
+  }
+  themeAction.onclick=()=>choose("theme",display.theme==="light"?"dark":"light");
+  updateThemeAction();
+  $("btnKeys").before(themeAction);
   const home=button("首页","home",()=>invoke("home"),"","返回审片首页  ⌘1");
   home.id="btnHome";
   document.querySelector(".file-info").before(home);
   const originalLoad=window.loadProject;
   window.loadProject=p=>{
     if(p){
+      fx.stop();
       canvas.hidden=true;
       shell.hidden=false;
       canvas.replaceChildren();
       covers.disconnect();
       pictureSerial++;
     }
-    return originalLoad(p);
+    const result=originalLoad(p);
+    if(p){
+      fx.enter(shell.querySelector(".file-info"));
+      fx.fold(shell.querySelector(".side-panel:not([hidden])"));
+    }
+    return result;
   };
   document.addEventListener("keydown",e=>{
     if(canvas.hidden)return;
+    if(e.key==="Escape" && $("selectionBar") && !$("selectionBar").hidden){
+      e.preventDefault();
+      checkAll(false);
+    }
     if(e.key==="Escape" && $("recordPage")) invoke("list");
     if($("recordPage") && (e.key==="ArrowRight"||e.key==="ArrowLeft")){
       e.preventDefault();const target=document.querySelector(".archive-item.chosen");
@@ -116,9 +174,64 @@
       refreshCover(image);
     }
   },{rootMargin:"180px"});
-  function makeCard(item){
+  // The mounted cards are the entire filtered result. Hidden records cannot be selected.
+  const checkedIDs=()=>new Set([...canvas.querySelectorAll(".record-check:checked")].map(box=>box.value));
+  function syncSelection(){
+    const count=canvas.querySelectorAll(".record-check:checked").length;
+    const total=canvas.querySelectorAll(".record-check").length;
+    const wasHidden=$("selectionBar").hidden;
+    $("selectionBar").hidden=count===0;
+    $("fileButtons").hidden=count>0;
+    $("selectionCount").textContent="已选 "+count+" 条";
+    $("checkAll").checked=count>0 && count===total;
+    $("checkAll").indeterminate=count>0 && count<total;
+    if(count && wasHidden)fx.island($("selectionBar"));
+    else if(count)fx.spring($("selectionCount"));
+    else if(!wasHidden)fx.enter($("fileButtons"));
+  }
+  function checkAll(checked){
+    for(const box of canvas.querySelectorAll(".record-check"))box.checked=checked;
+    syncSelection();
+  }
+  function selectionBar(){
+    const bar=el("div","selection-bar"),count=span(""),all=el("input"),label=el("label");
+    bar.id="selectionBar";bar.hidden=true;
+    count.id="selectionCount";count.setAttribute("aria-live","polite");
+    all.type="checkbox";all.id="checkAll";all.onchange=()=>checkAll(all.checked);
+    label.append(all,"全选当前结果");
+    const remove=button("删除记录","trash",async()=>{
+      const ids=checkedIDs();
+      if(!ids.size)return;
+      remove.disabled=true;
+      try{
+        if(await invoke("deleteRecords","",{ids:[...ids]}) && bar.isConnected){
+          let visible=0;
+          for(const box of canvas.querySelectorAll(".record-check:checked")){
+            const preview=box.closest(".lib-card").querySelector(".lib-visual");
+            const bounds=preview.getBoundingClientRect();
+            if(bounds.top>innerHeight || visible===3)break;
+            if(bounds.bottom>0){fx.dissolve(preview);visible++}
+          }
+          if(!visible)fx.dissolve(remove);
+          history=history.filter(item=>!ids.has(item.id));
+          populate();
+          window.appToast("已删除 "+ids.size+" 条记录，视频和批注文件已保留");
+        }
+      }finally{remove.disabled=false}
+    },"delete-records","删除选中的首页记录，保留视频和批注文件");
+    bar.append(label,count,button("取消选择",null,()=>checkAll(false),"","取消选择  Esc"),remove);
+    return bar;
+  }
+  function makeCard(item,checked){
     const row=el("article","lib-card");
-    const main=button("",null,()=>invoke("open",item.id),"lib-visual",item.live?"继续审片":"查看历史批注");
+    const name=item.name.replace(/\.[^.]+$/,"");
+    const pick=el("label","record-pick"),box=el("input","record-check");
+    box.type="checkbox";box.value=item.id;box.checked=checked;
+    box.setAttribute("aria-label","选择记录 · "+name);
+    box.onchange=syncSelection;
+    pick.title="选择记录";pick.append(box);
+    const open=button("",null,()=>invoke("open",item.id),"lib-open",(item.live?"继续审片 · ":"查看历史批注 · ")+name);
+    const main=span("lib-visual");
     const image=el("img");
     image.alt="";
     image.dataset.id=item.id;
@@ -126,37 +239,40 @@
     main.append(image);
     covers.observe(image);
     const status=item.live?(item.time>0?"继续审片":"已关联视频"):item.removed?"视频已清理":"视频未找到";
-    main.append(span("lib-badge"+(item.live?"":" offline"),status));
+    const badge=span("lib-badge"+(item.live?"":" offline"),status);
     if(item.duration)main.append(span("lib-length",time(item.duration)));
-    if(item.height)main.append(span("lib-res",item.height===2160?"4K":item.height+"P"));
     const hover=span("lib-hover");
     hover.append(icon(item.live?"play":"note"));
     main.append(hover);
     if(item.time>0 && item.duration>0 && item.live){
       const progress=span("lib-progress");progress.style.width=Math.min(100,100*item.time/item.duration)+"%"; main.append(progress);
     }
-    const body=el("div","lib-card-info");
-    const title=el("h3","lib-name",item.name.replace(/\.[^.]+$/,""));
+    const title=span("lib-name",name);
     title.title=item.path;
-    const meta=el("div","lib-facts");
-    meta.append(span("",item.saved));
-    if(item.live)meta.append(span("","·"),span("",item.size));
-    meta.append(span("spacer"));
-    if(item.pending)meta.append(span("waiting",item.pending+" 待改"));
-    else if(item.draft)meta.append(span("waiting","有草稿"));
-    else if(item.total)meta.append(span("","已完成"));
+    const meta=span("lib-facts");
+    const res=item.height===2160?"4K":item.height?item.height+"P":"";
+    if(res)main.append(span("lib-res",res));
+    const specs=span("lib-specs");
+    if(res)specs.append(span("lib-format",res));
+    if(item.live)specs.append(span("lib-size",item.size));
+    meta.append(span("lib-saved",item.saved),specs);
+    const summary=item.pending?item.pending+" 待改":item.draft?"有草稿":item.total?"已完成":"";
+    if(summary)meta.append(span("lib-summary"+(item.pending||item.draft?" waiting":""),summary));
+    open.setAttribute("aria-label",[open.title,item.live?"":status,summary,item.saved].filter(Boolean).join("，"));
+    open.append(main,title,meta,badge);
     const actions=el("div","lib-actions");
-    actions.append(button(item.total+" 条批注","note",()=>invoke("notes",item.id),"","查看批注和保存的截图"),span("spacer"),
+    actions.append(button(item.total+" 条批注","note",()=>invoke("notes",item.id),"lib-notes","查看 "+item.total+" 条批注和保存的截图"),span("spacer"),
       button("","folder",()=>invoke("find",item.id),"icon-btn","在访达中显示"),
       button("","link",()=>invoke("link",item.id),"icon-btn","复制本机审片链接"));
     if(item.live)actions.append(button("清理视频","trash",()=>invoke("trash",item.id),"recycle","仅将关联视频移到废纸篓，保留批注和字幕"));
     else actions.append(button("重新关联","import",()=>invoke("relink",item.id)));
-    body.append(title,meta,actions); row.append(main,body);
+    row.append(pick,open,actions);
     row.dataset.record=item.id;
     return row;
   }
   function populate(){
     const root=$("libContent");
+    const selected=checkedIDs();
     covers.disconnect();
     root.replaceChildren();
     const subset=history.filter(r=>(
@@ -171,11 +287,13 @@
       root.append(blank);
     }else{
       const grid=el("div","lib-cards");
-      grid.append(...subset.map(makeCard));
+      grid.append(...subset.map(item=>makeCard(item,selected.has(item.id))));
       root.append(grid);
     }
+    syncSelection();
   }
   function showPage(){
+    fx.stop();
     shell.hidden=true;
     canvas.hidden=false;
     canvas.replaceChildren();
@@ -192,7 +310,9 @@
     showPage();
     history=rows;
     const top=header();
-    top.append(span("spacer"),button("导入记录","import",()=>invoke("import"),"","关联已有的 .review 文件夹"),button("打开视频","plus",openVideo,"primary"));
+    const files=el("div");files.id="fileButtons";
+    files.append(button("导入记录","import",()=>invoke("import"),"","关联已有的 .review 文件夹"),button("打开视频","plus",openVideo,"primary"));
+    top.append(span("spacer"),appearance(),files,selectionBar());
     const page=el("div","library-scroll"),inner=el("div","library-inner");
     const head=el("div","shelf-head"),title=el("h2","","审片记录"),count=span("");
     count.id="recCount";
@@ -201,29 +321,37 @@
     hint.prepend(icon("lock"));
     const find=el("label","lib-find"),search=el("input");
     search.type="search";search.placeholder="搜索视频名称";search.value=query;
+    search.setAttribute("aria-label",search.placeholder);
     search.oninput=()=>{query=search.value; populate()};
     find.append(icon("search"),search);
     head.append(title,hint,span("spacer"),find);
     const legend=el("div","shelf-legend"),tabs=el("div","shelf-modes");
     for(const [value,label] of modes){
       const tab=button(label,null,()=>{
+        if(mode===value)return;
+        fx.liquid(tabs.querySelector(".chosen"),tab);
         mode=value;
-        for(const x of tabs.children){x.classList.toggle("chosen",x===tab);x.setAttribute("aria-pressed",String(x===tab))}
+        for(const x of tabs.querySelectorAll("button")){x.classList.toggle("chosen",x===tab);x.setAttribute("aria-pressed",String(x===tab))}
         populate();
+        fx.stack($("libContent"),".lib-card,.blank-library");
       },value===mode?"chosen":"");
       tab.dataset.mode=value;
       tab.setAttribute("aria-pressed",String(value===mode));
       tabs.append(tab);
     }
-    legend.append(tabs,span("spacer"),span("sort-order","最近审片优先"));
+    legend.append(tabs,span("spacer"),span("sort-order","最近审片优先"),
+      choices("layout","视图",[["list","列表","list"],["grid","网格","grid"]]));
     const content=el("div");content.id="libContent";
     inner.append(head,legend,content);page.append(inner);canvas.append(top,page);
     populate();
+    if(firstPaint){fx.launch(top);firstPaint=false}
+    fx.enter(head);
+    fx.stack(content,".lib-card,.blank-library");
   };
   window.showRecord=(row,notes)=>{
     showPage();
     const top=header();
-    top.append(button("首页","left",()=>invoke("list"),"lib-back"),span("spacer"),
+    top.append(button("首页","left",()=>invoke("list"),"lib-back"),span("spacer"),appearance(),
       button("复制链接","link",()=>invoke("link",row.id)),
       row.live?button("继续审片","play",()=>invoke("open",row.id),"primary"):button("重新关联视频","import",()=>invoke("relink",row.id),"primary"));
     const record=el("div");record.id="recordPage";
@@ -251,6 +379,7 @@
         if(serial!==pictureSerial)return;
         if(!src){frame.textContent="截图文件不可用，批注文字已保留";return}
         const img=el("img");img.src=src;img.alt="第 "+n.id+" 条批注截图";frame.replaceChildren(img);
+        fx.enter(foot);
       },"archive-item","查看 "+labelTime+" 批注");
       const meta=el("div","archive-meta");
       meta.append(el("b","",labelTime),span("",n.kind),span("spacer"),el("i",n.status==="done"?"resolved":"",n.status==="done"?"已完成":"待改"));
@@ -259,6 +388,7 @@
       list.append(sel);
     }
     record.append(stage,aside);canvas.append(top,record);
+    fx.fold(aside);fx.enter(heading);
     if(list.firstChild)list.firstChild.click();
     else frame.textContent=row.draft?"有未提交的草稿，关联视频后可继续编辑":"还没有提交批注";
   };

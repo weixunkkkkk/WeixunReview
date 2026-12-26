@@ -2,6 +2,7 @@
       // Native player and file access are scoped to the currently open movie.
       let FPS = 30, nativeRate = 30, project = "", position = 0, seekSerial = 0, motion = 0;
       const $ = id => document.getElementById(id);
+      const fx=window.reviewMotion;
       const bridge = (op,data={}) => window.webkit.messageHandlers.review.postMessage({op, project, ...data});
       const report = err => toast(String(err?.message || err).replace(/^Error: /,""),4000);
       const run = (op,data) => bridge(op,data).catch(report);
@@ -121,6 +122,7 @@
         const el = $("toast");
         el.textContent = msg;
         el.classList.add("show");
+        fx.island(el);
         clearTimeout(toast._t);
         toast._t = setTimeout(() => el.classList.remove("show"), ms);
       }
@@ -425,6 +427,7 @@
                       editingId:note.id,inPoint:note.endTime?note.seconds:null,outPoint:note.endSeconds});
         input.focus({preventScroll:true});
         input.setSelectionRange(input.value.length,input.value.length);
+        fx.enter($("editBar"));
       }
       function endEdit(){
         input.blur();
@@ -480,6 +483,7 @@
           }
           renderNotes();
           if(!$("notePanel").hidden) selectNote(note,true);
+          fx.enter(noteViews.get(note.id)?.card);
           if(resume) playVideo();
           saveFull();
         }finally{busyAdding=false}
@@ -529,11 +533,13 @@
         completedBatch.delete(n);
         state.notes.splice(index,1);
         if(state.activeNoteId===n.id) leaveNote();
+        fx.dissolve(view.card.querySelector("img")?.parentElement || view.card);
         removeView(view);
         renderNotes();
         saveFull();
         $("undoToast").firstElementChild.textContent="已删除批注 #"+n.id;
         $("undoToast").hidden=false;
+        fx.island($("undoToast"));
         deleteTimer=setTimeout(clearDeletion,5500);
       }
       function undoDelete(){
@@ -603,6 +609,7 @@
         check.onclick = () => {
           n.status = n.status === "done" ? "open" : "done";
           renderNotes();
+          fx.spring(check);
           saveFull();
         };
         card.querySelector(".delete").onclick=()=>deleteNote(view);
@@ -876,6 +883,7 @@
       // Filter tabs
       document.querySelectorAll("[data-filter]").forEach((btn) => {
         btn.onclick = () => {
+          if(state.filter!==btn.dataset.filter)fx.liquid(document.querySelector(".filter-tabs .active-tool"),btn);
           state.filter = btn.dataset.filter;
           document.querySelectorAll("[data-filter]").forEach(b => {
             b.classList.toggle("active-tool", b === btn);
@@ -976,8 +984,9 @@
         const action=actions[e.code==="Space"?" ":key];
         if(action){e.preventDefault();if(!e.repeat) action()}
       });
-      // 时间轴的刻度和字幕轨仅在切换文件、字幕或尺寸变化时绘制。
+      // The ruler is a canvas. Repaint its colors without touching playback or annotations.
       const map = $("timelineMap");
+      window.addEventListener("themechange", drawRuler);
       function drawRuler() {
         const w = track.clientWidth, h = track.clientHeight;
         if (!w || !h) return;
@@ -987,10 +996,12 @@
         const g = map.getContext("2d");
         g.scale(ratio, ratio);
         const valid = !!state.objectUrl && Number.isFinite(d) && d > 0;
-        g.fillStyle = valid ? "#2f2c3c" : "#27272f";
+        const colors = getComputedStyle(map);
+        const color = name => colors.getPropertyValue(name).trim();
+        g.fillStyle = color(valid ? "--ruler" : "--raised");
         g.fillRect(0, 27, w, 12);
         if (!valid) {
-          g.fillStyle = "#464651";
+          g.fillStyle = color("--tick");
           for (let x = 0; x < w; x += 12) g.fillRect(x, x%60 ? 19 : 15, 1, x%60 ? 4 : 8);
           return;
         }
@@ -999,17 +1010,18 @@
         const minor = major / (major/5 === Math.floor(major/5) ? 5 : 4);
         g.font = '11px Menlo, Consolas, monospace';
         g.textBaseline = "top";
+        const majorColor=color("--sub"), minorColor=color("--tick"), labelColor=color("--ruler-text");
         for (let i=0; i * minor <= d; i++) {
           const t=i * minor, x=Math.round(t/d * w);
           const full = i % Math.round(major/minor) === 0;
-          g.fillStyle = full ? "#898593" : "#50505f";
+          g.fillStyle = full ? majorColor : minorColor;
           g.fillRect(x, full ? 15 : 19, 1, full ? 8 : 4);
           if (full && x + 20 < w) {
-            g.fillStyle = "#a5a2b3";
+            g.fillStyle = labelColor;
             g.fillText(timecode(t).split(".")[0], x ? x-16 : x+7, 1);
           }
         }
-        g.fillStyle = "#8e7bb9";
+        g.fillStyle = color("--cue");
         for (const cue of state.subtitles) {
           if (cue.start >= d) break;
           const start = Math.round(w * cue.start / d);
@@ -1060,7 +1072,9 @@
       const cueRows=new Map(), cueSearch=$("cueSearch");
       let currentCueRow=null, reference=null, currentReferenceRow=null;
       function showPanel(id){
+        const changed=$(id).hidden;
         for(const panel of document.querySelectorAll(".side-panel")) panel.hidden=panel.id!==id;
+        if(changed && project)fx.fold($(id),id==="notePanel");
         $("btnSearch").setAttribute("aria-expanded",String(id==="cuePanel"));
         if(id==="cuePanel"){
           renderCues();
@@ -1207,11 +1221,13 @@
           compareList.append(card);
         }
         compareList.scrollTop=0;
+        fx.stack(compareList,".reference-card");
       }
 
       const menu = $("moreActions"), moreBtn = $("btnMore"), keys = $("shortcuts");
       function menuOpen(open) {
         menu.hidden = !open;
+        if(open)fx.fold(menu);
         moreBtn.setAttribute("aria-expanded",String(open));
       }
       moreBtn.onclick = () => menuOpen(menu.hidden);
@@ -1220,7 +1236,7 @@
       document.addEventListener("focusin",e => { if (!menu.hidden && !e.target.closest(".menu-anchor")) menuOpen(false); });
       function showKeys() {
         menuOpen(false);
-        if (!keys.open) keys.showModal();
+        if (!keys.open){keys.showModal();fx.enter(keys)}
       }
       $("btnShortcuts").onclick = $("btnKeys").onclick = showKeys;
       keys.addEventListener("click", e => {
@@ -1485,7 +1501,11 @@
         }catch(e){report(e)}
       };
       window.appToast=toast;
-      window.draggingFiles=on=>$("dropOverlay").classList.toggle("show",on);
+      window.draggingFiles=on=>{
+        const overlay=$("dropOverlay");
+        overlay.classList.toggle("show",on);
+        if(on)fx.enter(overlay);
+      };
       window.fullScreenState=on=>{
         document.body.classList.toggle("expanded",on);
         $("btnExpand").title=on?"退出全屏  F":"全屏  F";
