@@ -92,6 +92,7 @@
   window.loadProject=p=>{
     if(p){
       fx.stop();
+      rememberScroll();
       canvas.hidden=true;
       shell.hidden=false;
       canvas.replaceChildren();
@@ -131,7 +132,28 @@
     top.append(brand);
     return top;
   }
-  let history=[],mode="all",query="",pictureSerial=0;
+  let history=[],mode="all",query="",pictureSerial=0,homePage=0,scrollTop=0,checking=false;
+  function rememberScroll(){
+    const page=canvas.querySelector(".library-scroll");
+    if($("libContent") && page) scrollTop=page.scrollTop;
+    homePage++;
+    checking=false;
+  }
+  async function checkMedia(){
+    if(checking || !history.length || mode!=="missing") return;
+    const token=homePage;
+    checking=true;
+    populate();
+    try{
+      const live=await lib("availability");
+      if(token!==homePage) return;
+      for(const item of history) if(typeof live[item.id]==="boolean") item.live=live[item.id];
+    }catch(e){
+      if(token===homePage) window.appToast("未能检查全部视频，请重新筛选");
+    }finally{
+      if(token===homePage){checking=false;populate()}
+    }
+  }
   const modes=[["all","全部"],["pending","待修改"],["gone","视频已清理"],["missing","需重新关联"]];
   const time=t=>[Math.floor(t/60),Math.floor(t%60)].map(n=>String(n).padStart(2,"0")).join(":");
   function placeholder(){
@@ -154,7 +176,7 @@
     if(!image || !image.visible || image.hasAttribute("src"))return;
     if(image.busy){image.refresh=true;return}
     image.busy=true;
-    lib("poster",image.dataset.id).then(src=>{
+    lib("poster",image.dataset.id,{checkLive:mode!=="missing",page:homePage}).then(src=>{
       if(!image.isConnected||!image.visible)return;
       if(src){
         image.parentNode.querySelector(".film-art")?.remove();
@@ -279,9 +301,12 @@
       mode==="all" || mode==="pending"&&r.pending || mode==="gone"&&r.removed || mode==="missing"&&!r.live&&!r.removed
     ) && r.name.toLowerCase().includes(query.trim().toLowerCase()));
     $("recCount").textContent=subset.length;
+    const scanning=checking && mode==="missing";
+    root.setAttribute("aria-busy",String(scanning));
     if(!subset.length){
       const blank=el("div","blank-library");
-      blank.append(placeholder(),el("strong","",history.length?"没有匹配的记录":"开始第一次审片"),
+      if(scanning) blank.append(placeholder(),el("strong","","正在检查视频是否可用…"));
+      else blank.append(placeholder(),el("strong","",history.length?"没有匹配的记录":"开始第一次审片"),
         span("",history.length?"换个文件名或筛选条件试试":"拖入视频，或导入已有的 .review 记录文件夹"));
       if(!history.length)blank.append(button("选择本地视频","folder",openVideo,"primary"));
       root.append(blank);
@@ -293,6 +318,7 @@
     syncSelection();
   }
   function showPage(){
+    rememberScroll();
     fx.stop();
     shell.hidden=true;
     canvas.hidden=false;
@@ -300,7 +326,8 @@
     covers.disconnect();
     pictureSerial++;
   }
-  window.unavailable=id=>{
+  window.unavailable=(id,token)=>{
+    if(token!==homePage || mode==="missing")return;
     const entry=history.find(r=>r.id===id);
     if(!entry || !entry.live || canvas.hidden || !$("libContent"))return;
     entry.live=false;
@@ -328,11 +355,11 @@
     const legend=el("div","shelf-legend"),tabs=el("div","shelf-modes");
     for(const [value,label] of modes){
       const tab=button(label,null,()=>{
-        if(mode===value)return;
+        if(mode===value)return checkMedia();
         fx.liquid(tabs.querySelector(".chosen"),tab);
         mode=value;
         for(const x of tabs.querySelectorAll("button")){x.classList.toggle("chosen",x===tab);x.setAttribute("aria-pressed",String(x===tab))}
-        populate();
+        if(mode==="missing" && history.length && !checking) checkMedia();else populate();
         fx.stack($("libContent"),".lib-card,.blank-library");
       },value===mode?"chosen":"");
       tab.dataset.mode=value;
@@ -343,7 +370,8 @@
       choices("layout","视图",[["list","列表","list"],["grid","网格","grid"]]));
     const content=el("div");content.id="libContent";
     inner.append(head,legend,content);page.append(inner);canvas.append(top,page);
-    populate();
+    if(mode==="missing" && history.length) checkMedia();else populate();
+    page.scrollTop=scrollTop;
     if(firstPaint){fx.launch(top);firstPaint=false}
     fx.enter(head);
     fx.stack(content,".lib-card,.blank-library");

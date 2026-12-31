@@ -64,6 +64,8 @@ SOFTWARE.
 
 This source tree includes the project's own adapter in `Decoder/Reader.m`. FFmpeg source, headers, compiled libraries and other Homebrew packages are not vendored here. The packaging script links the adapter against a local installation of libavformat, libavcodec, libavutil, libswscale and libswresample, then bundles those libraries and their runtime dependencies into the local app.
 
-The [project license](LICENSE) covers the WeixunReview sources. Third-party libraries retain their own licenses. Check the actual build with `ffmpeg -version` and `ffmpeg -L`. The tested build used both `--enable-gpl` and `--enable-version3` and reported GPL version 3 or later. See the [FFmpeg licensing guide](https://ffmpeg.org/legal.html) and [configuration notes](https://ffmpeg.org/doxygen/trunk/md_LICENSE.html).
+The [project license](LICENSE) covers the WeixunReview sources. Third-party libraries retain their own licenses. Check the actual build with `ffmpeg -version` and `ffmpeg -L`. The previously tested Homebrew build used both `--enable-gpl` and `--enable-version3` and reported GPL version 3 or later. See the [FFmpeg licensing guide](https://ffmpeg.org/legal.html) and [configuration notes](https://ffmpeg.org/doxygen/trunk/md_LICENSE.html).
 
 Before distributing a compiled app, check the licenses of the complete set of linked libraries and meet the applicable requirements, including corresponding source and notices. The packaging script records the detected formula versions and available license files under `Contents/Resources/Licenses/`. These records alone do not fulfill all redistribution requirements.
+
+The universal distribution uses a separate FFmpeg 9.0.3 build with shared libraries, GPL, version 3 and nonfree components disabled. The build checks the LGPL 2.1 or later configuration. The corresponding source archive includes the exact build scripts, upstream sources and license notices.

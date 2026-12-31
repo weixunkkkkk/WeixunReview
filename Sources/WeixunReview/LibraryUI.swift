@@ -72,7 +72,10 @@ extension ReviewApp {
     func showHistory() async {
         let lib=library
         do {
-            let rows=try await fileTask{try lib.items().map{$0.payload()}}
+            let rows=try await fileTask{
+                try lib.refreshForHome()
+                return try lib.items().map{$0.payload()}
+            }
             guard store==nil else{return}
             _=try await js("window.showLibrary(rows)",args:["rows":rows])
         } catch {showError(error)}
@@ -91,6 +94,8 @@ extension ReviewApp {
     }
     func importRecords(_ urls:[URL]) async {
         let lib=library
+        guard !switching,!exiting else{return}
+        beginNavigation()
         if store != nil {await switchMovie(nil)}
         guard store==nil else{return}
         var count=0
@@ -107,25 +112,48 @@ extension ReviewApp {
     func openEntry(_ id:UUID,notesOnly:Bool=false) async {
         let lib=library
         guard !switching,!exiting else{return}
+        let request=beginNavigation()
         do {
             let entry=try await fileTask{try lib.item(id)}
+            guard request==navigationRequest else{return}
+            #if REVIEW_QA
+            await beforeEntryCheck?(id)
+            #endif
             let available=await Task.detached(priority:.userInitiated){entry.playable}.value
+            guard request==navigationRequest,!switching,!exiting else{return}
             if !notesOnly && available {
                 if currentID==id {window.makeKeyAndOrderFront(nil);return}
-                await switchMovie(entry.video,caption:entry.subtitle.flatMap{FileManager.default.fileExists(atPath:$0.path) ? $0:nil})
+                await switchMovie(entry.video,selected:entry,request:request)
                 return
             }
-            if store != nil {await switchMovie(nil)}
-            guard store==nil else{return}
-            let text=String(decoding:try JSONEncoder().encode(entry.notes),as:UTF8.self)
-            _=try await js("window.showRecord(row,JSON.parse(notes))",args:["row":entry.payload(available:available),"notes":text])
-        }catch{showError(error)}
+            if store != nil {await switchMovie(nil,request:request)}
+            guard store==nil,request==navigationRequest else{return}
+            // Closing the active editor may have committed newer notes.
+            let latest=try await fileTask{try lib.item(id)}
+            guard request==navigationRequest,!switching,!exiting else{return}
+            let text=String(decoding:try JSONEncoder().encode(latest.notes),as:UTF8.self)
+            _=try await js("window.showRecord(row,JSON.parse(notes))",args:["row":latest.payload(available:available),"notes":text])
+        }catch{if request==navigationRequest {showError(error)}}
     }
     func handleLibrary(_ body:[String:Any], done:@escaping(Any)->Void, fail:@escaping(Error)->Void) {
         let action=body["action"] as? String
         if action=="home" {done(true);goHome();return}
         if action=="import" {done(true);pickRecords();return}
         if action=="list" {done(true);Task{await showHistory()};return}
+        if action=="availability",store==nil {
+            let lib=library
+            Task {
+                do {
+                    let snapshot=try await fileTask{try lib.items().filter{!$0.removed}}
+                    // One background operation, independent of the save queue. Do not decode posters.
+                    let result=try await readPreview {
+                        Dictionary(uniqueKeysWithValues:snapshot.map{($0.id.uuidString,$0.playable)})
+                    }
+                    done(result)
+                }catch{fail(error)}
+            }
+            return
+        }
         if action=="deleteRecords" {
             guard let raw=body["ids"] as? [String],!raw.isEmpty else {fail(Issue("请先勾选要删除的记录"));return}
             let ids=Set(raw.compactMap(UUID.init(uuidString:)))
@@ -148,8 +176,10 @@ extension ReviewApp {
                     let root=lib.root
                     let cover=await Task.detached(priority:.utility){ReviewLibrary.cachedPoster(item,root:root)}.value
                     done(cover)
-                    let live=await Task.detached(priority:.utility){item.playable}.value
-                    if !live && !item.removed { web.callAsyncJavaScript("window.unavailable(id)",arguments:["id":id.uuidString],in:nil,in:.page,completionHandler:nil) }
+                    if body["checkLive"] as? Bool == true,let token=body["page"] as? Int,!item.removed {
+                        let live=try await readPreview{item.playable}
+                        if !live {web.callAsyncJavaScript("window.unavailable(id,token)",arguments:["id":id.uuidString,"token":token],in:nil,in:.page,completionHandler:nil)}
+                    }
                 case "image":
                     let number=body["number"] as? Int ?? -1
                     let item=try await fileTask{try lib.item(id)}
@@ -172,11 +202,17 @@ extension ReviewApp {
                     }else{throw Issue("原文件夹暂时不可用")}
                     done(true)
                 case "relink":
+                    guard !switching,!exiting else {done(false);return}
+                    let request=beginNavigation()
                     let item=try await fileTask{try lib.item(id)}
-                    done(true);relink(item)
+                    guard request==navigationRequest,store==nil else {done(false);return}
+                    done(true);relink(item,request:request)
                 case "trash":
+                    guard !switching,!exiting else {done(false);return}
+                    let request=beginNavigation()
                     let item=try await fileTask{try lib.item(id)}
                     try await fileTask{try item.verifyForTrash()}
+                    guard request==navigationRequest,store==nil else {done(false);return}
                     done(true)
                     askToTrash(item)
                 default: throw Issue("无法执行此操作")
@@ -187,6 +223,7 @@ extension ReviewApp {
     // Removing a library entry is independent of the separate movie-to-Trash flow.
     private func deleteRecords(_ ids:Set<UUID>) async throws -> Bool {
         guard store==nil,!switching,!exiting,window.attachedSheet==nil else {throw Issue("请先返回审片首页")}
+        beginNavigation()
         switching=true
         defer { finishSwitch() }
         let lib=library
@@ -219,22 +256,18 @@ extension ReviewApp {
         refreshHistory()
         return true
     }
-    func relink(_ item:HistoryItem){
+    func relink(_ item:HistoryItem,request:UUID){
         guard !isTesting else{return}
         let panel=NSOpenPanel()
         panel.canChooseFiles=true;panel.canChooseDirectories=false
         panel.prompt="重新关联"
         panel.message="请选择「\(item.name)」的同版视频，原批注和时间码将保留"
         panel.beginSheetModal(for:window){[weak self] result in
-            guard let self,result == .OK,let url=panel.url else{return}
+            guard let self,result == .OK,let url=panel.url,request==self.navigationRequest else{return}
             Task {
                 do {
-                    guard supportedMovies.contains(url.pathExtension.lowercased()), FileStamp.read(url) != nil else{ throw Issue("请选择本地视频文件") }
-                    let info=try await MovieInfo.read(url)
-                    let last=item.notes.map(\.seconds).max() ?? 0
-                    guard (item.duration==0 || abs(info.duration-item.duration)<0.15),last<=info.duration+0.03,abs(info.fps-item.fps)<0.12 else {
-                        throw Issue("所选视频与原记录的时长或帧率不匹配，未更改关联")
-                    }
+                    guard request==self.navigationRequest,self.store==nil else{return}
+                    guard supportedMovies.contains(url.pathExtension.lowercased()) else{ throw Issue("请选择本地视频文件") }
                     if item.name != url.lastPathComponent {
                         let a=NSAlert()
                         a.messageText="确认与原记录为同版剪辑？"
@@ -243,7 +276,7 @@ extension ReviewApp {
                         a.addButton(withTitle:"关联同版视频")
                         guard a.runModal() == .alertSecondButtonReturn else{return}
                     }
-                    await self.switchMovie(url,link:item)
+                    await self.switchMovie(url,selected:item,relinking:true,request:request)
                 }catch{self.showError(error)}
             }
         }

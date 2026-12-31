@@ -36,7 +36,7 @@
         playBtn.setAttribute("aria-label",on?"暂停":"播放");
       }
       function playVideo(){
-        if (!video.readyState || scrub || editingId != null) return;
+        if (!video.readyState || scrub || state.drawing || editingId != null) return;
         ++motion;
         if (stepTarget != null) seekTo(stepTarget);
         input.blur();
@@ -46,22 +46,26 @@
       }
       const lastTime = () => Math.max(0, (Math.ceil(video.duration*nativeRate-0.001)-1)/nativeRate);
       const clampTime = t => Math.max(0,Math.min(lastTime(),t));
+      function setSeeking(busy){
+        video.seeking=busy;
+        $("videoBox").setAttribute("aria-busy",String(busy));
+      }
       function seekTo(t,preview=false,stepping=false){
         if (!video.readyState) return Promise.resolve();
         if (!stepping) stepTarget=stepFlight=null;
         const serial=++seekSerial;
         position=clampTime(t);
-        video.seeking=true;
+        setSeeking(true);
         if (!scrub && !stepping) paintTime(position);
         return bridge("seek",{time:position,preview}).then(actual=>{
           if(serial!==seekSerial) return;
           // CMTime's timescale can round a fractional-rate frame slightly down.
           const nearest=Math.round(actual*nativeRate)/nativeRate;
           position=!preview && Math.abs(nearest-actual)<0.00002 ? nearest : actual;
-          video.seeking=false;
+          setSeeking(false);
           updateTick();
         }).catch(e=>{
-          if(serial===seekSerial){video.seeking=false;report(e)}
+          if(serial===seekSerial){setSeeking(false);report(e)}
         });
       }
       // Count every keydown, but keep only the latest destination behind one decoder request.
@@ -76,7 +80,7 @@
         });
       }
       function stepFrame(delta){
-        if(scrub || !video.readyState || editingId!=null) return;
+        if(scrub || state.drawing || !video.readyState || editingId!=null) return;
         video.pause();
         leaveNote();
         const from=stepTarget ?? position;
@@ -135,28 +139,32 @@
         return `${String(Math.floor(sec / 60)).padStart(2, "0")}:${String(sec % 60).padStart(2, "0")}.${String(ff).padStart(2, "0")}`;
       }
 
-      // 以真实起止时间匹配。先匹配有效字幕，再对空隙保留 150ms 容差。
+      // Prefer the latest active cue when two speakers overlap. Tolerance is
+      // for displaying speech only, never for skipping to the next caption.
       let subEnds = [];
-      function subAt(t, slack = 0) {
-        let lo = 0, hi = subEnds.length;
-        while (lo < hi) {
-          const mid = (lo + hi) >>> 1;
-          if (subEnds[mid] + slack <= t+0.00051) lo = mid + 1;
-          else hi = mid;
+      function activeCue(t,slack=0){
+        let lo=0,hi=state.subtitles.length;
+        const at=t+0.00051;
+        while(lo<hi){
+          const mid=(lo+hi)>>>1;
+          if(state.subtitles[mid].start<=at+slack) lo=mid+1;
+          else hi=mid;
         }
-        const sub = state.subtitles[lo];
-        if (sub && sub.start - slack <= t+0.00051) return sub;
-        return slack || !subEnds.length ? null : subAt(t, 0.15);
+        for(let i=lo-1;i>=0 && subEnds[i]+slack>at;i--)
+          if(state.subtitles[i].end+slack>at) return state.subtitles[i];
+        return null;
       }
+      const subAt=t=>activeCue(t) ?? activeCue(t,0.15);
 
       function parseSrtTime(str) {
-        const m = str.trim().replace(",", ".").match(/^(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)/);
-        if (!m) return NaN;
-        return Number(m[1] || 0) * 3600 + Number(m[2]) * 60 + Number(m[3]);
+        const m = str.trim().match(/^(?:(\d+):)?(\d+):(\d+(?:[.,]\d+)?)(?=\s|$)/);
+        if (!m || (m[1] && Number(m[2])>=60)) return NaN;
+        const seconds=Number(m[3].replace(",","."));
+        return seconds<60 ? Number(m[1] || 0)*3600 + Number(m[2])*60 + seconds : NaN;
       }
 
-      function loadSubtitleText(text, quiet=false) {
-        const blocks = text.replace(/\r\n/g, "\n").split(/\n\s*\n/);
+      function parseCues(text) {
+        const blocks = text.replace(/\r\n?/g, "\n").split(/\n\s*\n/);
         const subs = [];
         for (const b of blocks) {
           const lines = b.trim().split("\n");
@@ -165,16 +173,26 @@
           const [a, c] = lines[timeLineIdx].split("-->");
           const content = lines.slice(timeLineIdx + 1).join(" ").replace(/<[^>]+>/g, "").trim();
           const start = parseSrtTime(a), end = parseSrtTime(c);
-          if (content && end >= start) subs.push({ start, end, text: content });
+          if (content && Number.isFinite(end) && end > start) subs.push({ start, end, text: content });
         }
-        if (!subs.length) { toast("没有找到可用的字幕");return; }
+        return subs;
+      }
+      window.validCaptions=(text,duration)=>parseCues(text).some(c=>c.start<duration);
+      function loadSubtitleText(text, quiet=false) {
+        const subs=parseCues(text);
+        if(!subs.some(c=>c.start<video.duration)){
+          toast(subs.length?"字幕时间超出视频范围":"没有找到可用的字幕");
+          return 0;
+        }
+        cueSearch.value="";
         state.subtitles = subs.sort((a,b) => a.start - b.start);
         let longest = 0;
         subEnds = subs.map(s => longest = Math.max(longest, s.end));
         syncSubtitleTools();
         if(!$("cuePanel").hidden) renderCues();
         updateTick();
-        if(!quiet) toast(subs.length ? "已挂载字幕：共 " + subs.length + " 条" : "没有找到可用的字幕", subs.length ? 1400 : 2600);
+        if(!quiet) toast("已挂载 " + subs.length + " 条字幕",1400);
+        return subs.length;
       }
 
       // ── Canvas Sync & Drawing ──
@@ -189,55 +207,14 @@
         redraw();
       }
 
-      function drawShape(g, s, w, h, lineScale = 1) {
-        g.save();
-        g.strokeStyle = s.color;
-        g.fillStyle = s.color;
-        g.lineWidth = 3 * lineScale;
-        g.lineCap = "round";
-        g.lineJoin = "round";
-
-        if (s.type === "rect") {
-          const x = Math.min(s.x1, s.x2) * w, y = Math.min(s.y1, s.y2) * h;
-          const rw = Math.abs(s.x2 - s.x1) * w, rh = Math.abs(s.y2 - s.y1) * h;
-          g.fillStyle = s.color + "22";
-          g.fillRect(x, y, rw, rh);
-          g.strokeRect(x, y, rw, rh);
-        } else if (s.type === "circle") {
-          const cx = ((s.x1 + s.x2) / 2) * w, cy = ((s.y1 + s.y2) / 2) * h;
-          const rx = Math.abs(s.x2 - s.x1) * w / 2, ry = Math.abs(s.y2 - s.y1) * h / 2;
-          g.beginPath();
-          g.ellipse(cx, cy, Math.max(2, rx), Math.max(2, ry), 0, 0, Math.PI * 2);
-          g.fillStyle = s.color + "1c";
-          g.fill();
-          g.stroke();
-        } else if (s.type === "arrow") {
-          const x1 = s.x1 * w, y1 = s.y1 * h, x2 = s.x2 * w, y2 = s.y2 * h;
-          g.beginPath(); g.moveTo(x1, y1); g.lineTo(x2, y2); g.stroke();
-          const ang = Math.atan2(y2 - y1, x2 - x1);
-          const head = 15 * lineScale;
-          g.beginPath();
-          g.moveTo(x2, y2);
-          g.lineTo(x2 - head * Math.cos(ang - 0.45), y2 - head * Math.sin(ang - 0.45));
-          g.lineTo(x2 - head * Math.cos(ang + 0.45), y2 - head * Math.sin(ang + 0.45));
-          g.closePath();
-          g.fill();
-        } else if (s.type === "pen" && s.points && s.points.length > 1) {
-          g.beginPath();
-          g.moveTo(s.points[0].x * w, s.points[0].y * h);
-          for (let i = 1; i < s.points.length; i++) g.lineTo(s.points[i].x * w, s.points[i].y * h);
-          g.stroke();
-        }
-        g.restore();
-      }
-
       let drawRAF = 0, penRect = null, activePointer = null;
       function redraw() {
         if (drawRAF) cancelAnimationFrame(drawRAF);
         drawRAF = 0;
-        const displayed = recalledShapes ?? state.shapes;
+        const displayed = recalledShapes ?? (draftAway(scrub?.target ?? stepTarget ?? position) ? [] : state.shapes);
         const count = displayed.length;
-        const hint = count ? (recalledShapes?"回看 ":"已标注 ")+count+" 处" : "画面无标注";
+        const hint = count ? (recalledShapes?"回看 ":"已标注 ")+count+" 处"
+          : !recalledShapes && state.shapes.length ? "草稿 "+state.shapes.length+" 处" : "画面无标注";
         if ($("drawCountHint").textContent !== hint) $("drawCountHint").textContent = hint;
         $("drawCountHint").classList.toggle("marked", count > 0);
         const visible = count > 0 || !!state.drawing;
@@ -259,7 +236,12 @@
         };
       }
       canvas.addEventListener("pointerdown", e => {
-        if (e.button !== 0 || video.readyState < 2 || video.seeking || scrub || state.drawing) return;
+        if (e.button !== 0 || video.readyState < 2 || scrub || state.drawing) return;
+        if(video.seeking || stepTarget!=null) return toast("正在定位画面，等当前帧显示后再标注",1400);
+        if(draftAway()){
+          returnToDraft();
+          return toast("已回到草稿所在帧，请在这里继续标注");
+        }
         beginCompose();
         activePointer = e.pointerId;
         if(e.isTrusted) canvas.setPointerCapture(e.pointerId);
@@ -300,7 +282,7 @@
         }
         redraw();
       });
-      canvas.addEventListener("lostpointercapture", e => {
+      for(const type of ["lostpointercapture","pointercancel"]) canvas.addEventListener(type, e => {
         if (activePointer !== e.pointerId) return;
         state.drawing = null;
         activePointer = null;
@@ -334,27 +316,45 @@
       let recalledShapes=null, deleted=null, deleteTimer;
       const rangeLabel=n=>n.endTime ? n.time+" → "+n.endTime : n.time;
       const frameTime=t=>frameOf(clampTime(t))/nativeRate;
+      const hasContent=()=>!!(input.value || state.shapes.length || state.drawing);
+      const anchor=()=>inPoint ?? composeAt;
+      const draftAway=(t=stepTarget ?? position)=>anchor()!=null && frameOf(t)!==frameOf(anchor());
+      function returnToDraft(){
+        if(!project || scrub || state.drawing || anchor()==null) return;
+        video.pause();
+        selectNote(null);
+        recalledShapes=null;
+        wasPlayingBeforeCompose=false;
+        seekTo(anchor());
+        redraw();
+      }
+      $("draftTime").onclick=returnToDraft;
+      function paintAnchor(t){
+        $("composerTc").textContent=timecode(anchor() ?? t);
+        const away=draftAway(t);
+        if($("draftTime").disabled===away){
+          $("draftTime").disabled=!away;
+          $("draftTime").title=away?"回到草稿所在帧":"批注时间";
+        }
+      }
       function beginCompose(){
         if(!project || scrub) return;
         if(recalledShapes){recalledShapes=null;selectNote(null);redraw()}
         if(!video.paused) wasPlayingBeforeCompose=true;
         const pause=video.pause(), stamp=motion, serial=seekSerial;
+        // A draft stays on its source frame across seeks, focus changes and saves.
+        if(anchor()!=null) return;
         composeAt=frameTime(stepTarget ?? position);
+        paintAnchor(position);
         pause.then(()=>{
           if(stamp!==motion || serial!==seekSerial || composeAt==null) return;
           composeAt=frameTime(stepTarget ?? position);
-          $("composerTc").textContent=timecode(inPoint ?? composeAt);
+          paintAnchor(stepTarget ?? position);
         });
       }
       function suggestKind(){
         if(kindLocked || editingId!=null) return;
-        const rules=[
-          [/隐私|打码|马赛克|车牌|手机号|身份证|遮住姓名/, "隐私打码"],
-          [/BGM|音量|音效|降噪|配乐|背景音乐|爆音|人声|底噪/i, "音频/配音/BGM"],
-          [/删掉|删句|剪掉|删这|删除这段|剪短|啰嗦|节奏|停顿|冗长|卡点/, "剪辑/节奏时长"],
-          [/错字|错别字|字幕|口播|说错|漏字|打错|别字|标点/, "修改文字/字幕"]
-        ];
-        kind.value=state.shapes.length ? defaultKind : rules.find(([re])=>re.test(input.value))?.[1] || defaultKind;
+        kind.value=reviewKind(input.value,state.shapes.length,defaultKind);
         kind.classList.toggle("suggested",kind.value!==defaultKind);
       }
       function showRange(){
@@ -362,23 +362,27 @@
         $("rangeChip").hidden=$("rangeBand").hidden=!has;
         $("markIn").setAttribute("aria-pressed",String(has));
         $("markOut").setAttribute("aria-pressed",String(complete));
-        $("composerTc").textContent=timecode(inPoint ?? composeAt ?? position);
+        paintAnchor(stepTarget ?? position);
         if(!has) return;
         $("rangeText").textContent=timecode(inPoint)+" → "+(complete?timecode(outPoint):"按 O 标出点");
         $("rangeBand").style.left=100*inPoint/video.duration+"%";
         $("rangeBand").style.width=(complete?100*(outPoint-inPoint)/video.duration:0)+"%";
       }
       function markRange(which){
-        if(!project || editingId!=null || scrub) return;
+        if(!project || editingId!=null || scrub || state.drawing) return;
         const t=frameTime(stepTarget ?? position);
         if(which==="in"){
-          inPoint=t;
+          if(state.shapes.length && draftAway(t)) return toast("请先提交或清除原帧的画面标注");
+          composeAt=inPoint=t;
           if(outPoint<=t) outPoint=null;
         }else if(which==="out"){
           if(inPoint==null) return toast("先按 I 标记入点");
           if(t<=inPoint) return toast("出点需要晚于入点");
           outPoint=t;
-        }else inPoint=outPoint=null;
+        }else{
+          composeAt=hasContent()?anchor():null;
+          inPoint=outPoint=null;
+        }
         showRange();
         saveDraft();
       }
@@ -481,8 +485,10 @@
             input.blur();
             restoreDraft(null);
           }
-          renderNotes();
-          if(!$("notePanel").hidden) selectNote(note,true);
+          if(state.filter==="done" && note.status!=="done")
+            document.querySelector('[data-filter="open"]').click();
+          else renderNotes();
+          if(!$("notePanel").hidden && !hasContent() && inPoint==null) selectNote(note,true);
           fx.enter(noteViews.get(note.id)?.card);
           if(resume) playVideo();
           saveFull();
@@ -502,7 +508,8 @@
       }
 
       function jumpToNote(note, reveal = false) {
-        if(!video.readyState || editingId!=null || scrub) return;
+        if(!video.readyState || scrub || state.drawing) return;
+        if(editingId!=null) return toast("请先保存或取消当前编辑");
         video.pause();
         leaveNote();
         seekTo(note.seconds);
@@ -529,7 +536,7 @@
         if(n.id===editingId) return toast("请先保存或取消当前编辑");
         clearDeletion();
         const index=state.notes.indexOf(n);
-        deleted={note:n,index,refresh:refreshShots.delete(n.id)};
+        deleted={note:n,index,refresh:refreshShots.delete(n.id),batch:completedBatch,status:completedBatch.get(n)};
         completedBatch.delete(n);
         state.notes.splice(index,1);
         if(state.activeNoteId===n.id) leaveNote();
@@ -544,12 +551,13 @@
       }
       function undoDelete(){
         if(!deleted) return;
-        const {note,index,refresh}=deleted;
+        const {note,index,refresh,batch,status}=deleted;
+        if(batch===completedBatch && status!=null) completedBatch.set(note,status);
         clearDeletion();
         state.notes.splice(index,0,note);
         if(refresh || !note.shot) refreshShots.add(note.id);
         renderNotes();
-        if(editingId==null && !recalledShapes) selectNote(note,true);
+        if(editingId==null && !recalledShapes && !noteViews.get(note.id).card.hidden) selectNote(note,true);
         saveFull();
         toast("已恢复批注 #"+note.id);
       }
@@ -566,6 +574,7 @@
         const {note:n, card, dot, check} = view;
         const done = n.status === "done";
         card.hidden = state.filter !== "all" && (state.filter === "done") !== done;
+        positionDot(view);
         if (view.done === done) return;
         view.done = done;
         card.classList.toggle("done", done);
@@ -606,7 +615,8 @@
           jumpToNote(n);
         };
         const check = card.querySelector(".check");
-        check.onclick = () => {
+        check.onclick = e => {
+          e.stopPropagation();
           n.status = n.status === "done" ? "open" : "done";
           renderNotes();
           fx.spring(check);
@@ -622,12 +632,11 @@
         const view = {card, dot, note:n, body, check};
         noteViews.set(n.id, view);
         attachThumb(n);
-        positionDot(view);
         return view;
       }
 
       // 只保存本次改动的状态，复用原批注、截图和时间轴节点。
-      const completedBatch = new Map();
+      let completedBatch = new Map();
       const completeAll = $("btnCompleteAll");
       completeAll.onclick = event => {
         if (event.detail > 1) return; // 双击时避免第二次点击立刻撤销。
@@ -643,14 +652,14 @@
         }
         const count = completedBatch.size;
         if (!count) return;
-        if (undo) completedBatch.clear();
+        if (undo) completedBatch=new Map();
         renderNotes();
         saveFull();
         toast(undo ? "已恢复 " + count + " 条待改批注" : "已完成 " + count + " 条批注");
       };
 
       function updateCompleteAll(open) {
-        if (open) completedBatch.clear();
+        if (open && (completedBatch.size || deleted?.batch===completedBatch)) completedBatch=new Map();
         const undo = completedBatch.size > 0;
         completeAll.disabled = !open && !undo;
         completeAll.classList.toggle("undo", undo);
@@ -663,6 +672,7 @@
 
       // 已有卡片、定位点和图片节点留在原位。仅新建批注需要插入 DOM。
       function renderNotes() {
+        phoneRevision++;
         const list = $("notesList");
         let open = 0, visible = 0;
         const sorted = [...state.notes].sort((a,b) => a.seconds - b.seconds || a.id - b.id);
@@ -679,8 +689,10 @@
           if (!view.done) open++;
           if (!view.card.hidden) visible++;
         }
+        if(editingId==null && noteViews.get(state.activeNoteId)?.card.hidden) leaveNote();
         $("totalCount").textContent = sorted.length;
         $("noteCount").textContent = sorted.length ? (open ? open + " 条待改" : "全部完成") : "";
+        $("exportCount").textContent = open + " 条";
         updateCompleteAll(open);
         $("emptyNotes").hidden = !!visible;
         if (!visible) {
@@ -689,9 +701,9 @@
         }
       }
 
-      function positionDot({dot, note}) {
+      function positionDot({dot, note, card}) {
         const d = video.duration;
-        dot.hidden = !Number.isFinite(d) || d <= 0 || note.seconds > d;
+        dot.hidden = card.hidden || !Number.isFinite(d) || d <= 0 || note.seconds > d;
         if (!dot.hidden) dot.style.left = `${100 * note.seconds / d}%`;
       }
       function renderTimelineDots() {
@@ -706,14 +718,15 @@
       const track = $("timelineTrack");
       const wrap = $("timelineWrap");
       let scrub = null, stepTarget = null, stepFlight = null, lastFrame = -1, lastProgress = -1;
-      let lastSub;
+      let lastSub, lastActive;
       function paintTime(t) {
         const d = video.duration;
         const frame = frameOf(t);
         if (frame !== lastFrame) {
           lastFrame = frame;
           $("tcDisplay").textContent = timecode(t);
-          $("composerTc").textContent = timecode(inPoint ?? composeAt ?? t);
+          paintAnchor(t);
+          if(!recalledShapes && state.shapes.length && canvas.classList.contains("marked")===draftAway(t)) redraw();
           $("frameDisplay").textContent = `第 ${frame} 帧`;
         }
         const fraction = Number.isFinite(d) && d > 0 ? Math.min(1, t / d) : 0;
@@ -722,15 +735,18 @@
           $("timelineFill").style.transform = `scaleX(${fraction})`;
           $("timelineHead").style.transform = `translateX(${fraction * 100}%)`;
         }
-        const sub = subAt(t);
+        const active=activeCue(t), sub=active ?? activeCue(t,0.15);
+        if(lastActive!==active || (!active && state.subtitles.length)){
+          lastActive=active;
+          $("prevCue").disabled = !adjacentCue(t, -1, active);
+          $("nextCue").disabled = !adjacentCue(t, 1, active);
+        }
         if (lastSub !== sub) {
           lastSub = sub;
           bar.textContent = sub?.text || (state.subtitles.length ? "（此处无口播）" : noSub);
           bar.classList.toggle("muted", !sub);
           bar.title = sub?.text || "";
           followCue(sub);
-          $("prevCue").disabled = !adjacentCue(t, -1, sub);
-          $("nextCue").disabled = !adjacentCue(t, 1, sub);
         }
       }
       function updateTick() {
@@ -740,9 +756,9 @@
         selectNote(null);
         if(recalledShapes){recalledShapes=null;redraw()}
         if(editingId==null){
-          composeAt=null;
+          if(!hasContent() && inPoint==null) composeAt=null;
           wasPlayingBeforeCompose=false;
-          $("composerTc").textContent=timecode(inPoint ?? position);
+          paintAnchor(position);
         }
       }
       playBtn.onclick = () => {
@@ -817,7 +833,7 @@
       });
       wrap.onpointerleave=()=>tip.hidden=true;
       wrap.addEventListener("pointerdown", e => {
-        if (e.button !== 0 || scrub || editingId!=null || e.target.closest(".timeline-dot") ||
+        if (e.button !== 0 || scrub || state.drawing || editingId!=null || e.target.closest(".timeline-dot") ||
             !Number.isFinite(video.duration) || !video.duration) return;
         const {left, width} = track.getBoundingClientRect();
         tip.hidden=true;
@@ -869,6 +885,11 @@
         };
       });
       function changeDrawing(clear){
+        if(state.drawing) return;
+        if(!recalledShapes && state.shapes.length && draftAway()){
+          returnToDraft();
+          return toast("已回到草稿所在帧，请确认后再撤笔或清除");
+        }
         if(recalledShapes){leaveNote();return}
         if(!state.shapes.length) return;
         if(clear) state.shapes=[];
@@ -917,7 +938,7 @@
       };
       window.undoReview=()=>{
         const focused=document.activeElement;
-        if(!project || keys.open || document.body.classList.contains("blocked") ||
+        if(!project || keys.open || phoneDialog.open || document.body.classList.contains("blocked") ||
            (focused.matches("textarea,input,select") && (focused!==input || input.value))) return false;
         if(state.shapes.length && !recalledShapes) changeDrawing(false);
         else if(deleted) undoDelete();
@@ -926,7 +947,7 @@
       };
       document.addEventListener("keydown",e=>{
         if(!project || e.defaultPrevented || e.isComposing || e.keyCode===229 ||
-           document.body.classList.contains("blocked") || keys.open) return;
+           document.body.classList.contains("blocked") || keys.open || phoneDialog.open) return;
         if(!menu.hidden){
           if(e.key==="Escape"){menuOpen(false);moreBtn.focus()}
           return;
@@ -968,7 +989,7 @@
         if(e.shiftKey) return;
         const actions={
           " ":()=>playBtn.click(),
-          j:()=>{if(editingId==null && !scrub){leaveNote();seekTo(position-3)}},
+          j:()=>{if(editingId==null && !scrub && !state.drawing){leaveNote();seekTo(position-3)}},
           k:()=>video.pause(),l:()=>video.paused ? playVideo() : changeSpeed(1),
           "[":()=>changeSpeed(-1),"]":()=>changeSpeed(1),
           arrowup:()=>seekCue(-1),arrowdown:()=>seekCue(1),
@@ -1030,11 +1051,12 @@
         }
       }
       function syncSubtitleTools() {
+        phoneRevision++;
         const n = state.subtitles.length;
         $("ccText").textContent = n ? "字幕 " + n + " 条" : "挂载字幕";
         $("btnOpenSrt").classList.toggle("loaded", !!n);
         $("btnOpenSrt").title = n ? "已挂载 " + n + " 条字幕，点击更换" : "挂载 SRT / VTT 字幕";
-        lastSub = undefined;
+        lastActive = lastSub = undefined;
         drawRuler();
       }
       function cueIndex(t, dir, sub) {
@@ -1054,14 +1076,16 @@
         return cue && cue.start < video.duration && state.objectUrl ? cue : null;
       }
       function jumpCue(cue){
-        if(!cue || scrub || !video.readyState || editingId!=null) return;
+        if(!cue || scrub || !video.readyState || state.drawing) return;
+        if(editingId!=null) return toast("请先保存或取消当前编辑");
+        if(cue.start>=video.duration) return toast("这句字幕的时间超出视频范围");
         video.pause();
         leaveNote();
         seekTo(Math.ceil(cue.start*nativeRate-0.02)/nativeRate);
       }
       function seekCue(dir) {
         const t=stepTarget ?? position;
-        jumpCue(adjacentCue(t, dir, subAt(t)));
+        jumpCue(adjacentCue(t, dir, activeCue(t)));
       }
       $("prevCue").onclick = () => seekCue(-1);
       $("nextCue").onclick = () => seekCue(1);
@@ -1083,7 +1107,7 @@
         }else cueSearch.blur();
       }
       document.querySelectorAll(".back-notes").forEach(b=>b.onclick=()=>showPanel("notePanel"));
-      window.findCaption=()=>{if(project && !keys.open) showPanel("cuePanel")};
+      window.findCaption=()=>{if(project && !keys.open && !phoneDialog.open) showPanel("cuePanel")};
       $("btnSearch").onclick=()=>$("cuePanel").hidden ? window.findCaption() : showPanel("notePanel");
       function followCue(cue){
         if($("cuePanel").hidden) return;
@@ -1107,6 +1131,7 @@
           if(query && !cue.text.toLowerCase().includes(query)) continue;
           const row=document.createElement("button"), time=document.createElement("time");
           row.className="cue-row";
+          if(cue.start>=video.duration){row.disabled=true;row.title="字幕时间超出视频范围"}
           time.textContent=timecode(Math.ceil(cue.start*nativeRate-0.02)/nativeRate);
           row.append(time,document.createTextNode(cue.text));
           row.onclick=()=>{cueSearch.blur();jumpCue(cue)};
@@ -1187,6 +1212,7 @@
           jump.title="在当前视频定位到 "+n.time;
           jump.onclick=()=>{
             if(editingId!=null) return toast("请先保存或取消当前编辑");
+            if(scrub || state.drawing) return;
             video.pause();
             leaveNote();
             seekTo(n.seconds);
@@ -1247,12 +1273,12 @@
         document.querySelectorAll(".cmd").forEach(k => k.textContent = "Ctrl");
       const expand = $("btnExpand");
       // One ordered writer. A full revision supersedes a pending draft, never the reverse.
-      let dirty=false, needsFull=false, pending=null, delayed=null, retryImages=false;
+      let dirty=false, needsFull=false, pending=null, delayed=null, retryImages=false, retryIndex=false;
       const refreshShots=new Set();
       function status(msg,error=false){
         $("saveState").textContent=msg;
         $("saveState").classList.toggle("warning",error);
-        $("saveState").title=error ? "点击重试，或从更多菜单导出副本" : "立即保存审片记录  ⌘S";
+        $("saveState").title=error ? "点击重试，或从更多菜单备份全部记录" : "立即保存审片记录  ⌘S";
       }
       function serialize(full=true){
         const active=captureDraft();
@@ -1292,10 +1318,12 @@
                     attachThumb(n);
                   }
                 }
+                retryIndex=result.indexSaved===false;
+                if(retryIndex) toast("审片文件已保存，首页记录未更新。返回首页后请核对记录",4500);
                 retryImages=!!result.missing.length;
                 if(retryImages) toast("部分截图未生成，文字与标注已保存。点右上角重试",3800);
               }else await bridge("saveDraft",{raw:serialize(false)});
-              if(!dirty) status(retryImages?"文字已存 · 重试截图":"已自动保存",retryImages);
+              if(!dirty) status(retryIndex?"已存 · 首页未更新":retryImages?"文字已存 · 重试截图":"已自动保存",retryImages||retryIndex);
             }catch(e){
               dirty=true;
               needsFull=needsFull || all;
@@ -1316,7 +1344,11 @@
         return position;
       };
       input.addEventListener("input",e=>{
-        if(!video.paused) beginCompose();
+        if(!video.paused || anchor()==null) beginCompose();
+        if(!hasContent() && inPoint==null && editingId==null){
+          composeAt=null;
+          paintAnchor(position);
+        }
         if(!e.isComposing) suggestKind();
         saveDraft();
       });
@@ -1376,7 +1408,237 @@
         view.body.append(img);
         visibleThumbs.observe(img);
       }
+      // One local document owns both clients. The phone submits narrowly
+      // scoped changes. Private drafts and previous-version data stay here.
+      let phoneRevision=0,phoneRun=0,phoneMode="off";
+      const receipts=new Set(),phoneDialog=$("phoneDialog");
+      function phoneMessage(text,warning=false){
+        $("phoneInfo").textContent=text;
+        $("phoneInfo").classList.toggle("warning",warning);
+      }
+      let progressTimer;
+      const original=$("phoneOriginal"),proxy=$("phoneProxy");
+      function describeQuality(){
+        $("phoneChoiceHint").textContent=proxy.checked
+          ?"可以先扫码。Mac 在后台转换整片，完成后手机自动载入。"
+          :"按需读取原片，手机无法播放时再选 720p。";
+      }
+      function chooseQuality(){
+        original.disabled=!/\.(mp4|mov|m4v|webm)$/i.test(state.videoName);
+        $("phoneOriginalHint").textContent=original.disabled?"此文件格式不支持直连":"无需转码，保留原画质";
+        $("phoneDirect").hidden=original.disabled;
+        if(original.disabled)proxy.checked=true;
+        describeQuality();
+      }
+      original.onchange=proxy.onchange=describeQuality;
+      function phoneDisplay(mode){
+        phoneMode=mode;
+        const off=mode==="off",pair=mode==="pair";
+        if(off || mode==="preparing"){
+          clearTimeout(progressTimer);
+          $("phoneConversion").hidden=true;
+        }
+        $("phoneButton").toggleAttribute("data-active",!off);
+        $("phoneButton").querySelector("span").textContent=mode==="on"?"手机已连接":off?"手机审片":"等待连接";
+        $("phoneSetup").hidden=$("phoneStart").hidden=$("phoneReset").hidden=!off;
+        if(!off)$("phoneReset").open=false;
+        $("phoneStop").hidden=off;
+        $("phoneStop").textContent=mode==="preparing"?"取消开启":"停止共享";
+        $("phonePair").hidden=!pair;
+        $("phoneGuide").hidden=!off&&!pair;
+        if(!pair){
+          $("phoneQR").removeAttribute("src");
+          $("phonePin").textContent=$("phoneFingerprint").textContent="";
+          $("phoneGuide").open=false;
+          $("phoneCert").textContent="在访达显示公开证书";
+        }
+      }
+      function resetPhone(){
+        ++phoneRun;
+        receipts.clear();
+        phoneDisplay("off");
+        $("phoneRenew").checked=false;
+        original.checked=true;
+        if(project)chooseQuality();
+        phoneMessage("");
+      }
+      window.phoneStopped=message=>{
+        resetPhone();
+        phoneMessage(message);
+        if(message && !phoneDialog.open) toast(message);
+      };
+      window.phonePaired=()=>{
+        phoneDisplay("on");
+        phoneMessage($("phoneConversion").hidden
+          ?"iPhone 已连接。共享最长 2 小时，切片或返回首页会停止。"
+          :"iPhone 已连接，预览完成后会自动载入。");
+        toast("iPhone 已连接");
+      };
+      $("phoneButton").onclick=()=>{
+        if(!project)return;
+        video.pause();
+        if(phoneMode==="off")chooseQuality();
+        $("phoneMovie").textContent=state.videoName;
+        if(!phoneDialog.open){phoneDialog.showModal();fx.enter(phoneDialog)}
+      };
+      $("phoneHide").onclick=()=>phoneDialog.close();
+      function showCertificate(info){
+        $("phoneCert").textContent="在访达显示 Weixun-Review-"+info.shortID+".cer";
+        $("phoneFingerprint").textContent="SHA-256  "+info.fingerprint;
+        $("phoneRenew").checked=false;
+      }
+      $("phoneCert").onclick=async()=>{
+        const generation=phoneRun;
+        $("phoneStart").disabled=$("phoneCert").disabled=$("phoneRenew").disabled=true;
+        if(phoneMode==="off")phoneMessage("正在本机准备证书…");
+        try{
+          const info=await bridge("phoneCertificate",{renew:$("phoneRenew").checked});
+          if(generation!==phoneRun || phoneMode==="on")return;
+          showCertificate(info);
+          if(phoneMode==="off")phoneMessage("证书已准备好。当前未共享视频，安装并核对后再开启。");
+        }catch(e){if(generation===phoneRun)phoneMessage(String(e.message||e),true)}
+        finally{$("phoneStart").disabled=$("phoneCert").disabled=$("phoneRenew").disabled=false}
+      };
+      $("phoneStop").onclick=async()=>{
+        const run=phoneRun;
+        try{await bridge("phoneStop");if(run===phoneRun)window.phoneStopped("已停止共享")}
+        catch(e){phoneMessage("停止失败，请返回首页断开连接",true)}
+      };
+      async function trackPreview(generation){
+        if(generation!==phoneRun)return;
+        try{
+          const {percent,elapsed}=await bridge("phoneProgress");
+          if(generation!==phoneRun)return;
+          if(percent>=100){
+            $("phoneConversion").hidden=true;
+            $("phoneButton").querySelector("span").textContent=phoneMode==="on"?"手机已连接":"等待连接";
+            phoneMessage(phoneMode==="on"?"720p 预览已就绪，手机将自动载入。":"720p 预览已就绪，请扫码连接。");
+            if(!phoneDialog.open)toast("720p 预览已就绪");
+            return;
+          }
+          const phase=percent>=99?"正在校验预览":"正在生成 720p 预览";
+          $("phonePhase").textContent=phase;
+          $("phoneBar").value=percent;
+          $("phonePercent").textContent=percent+"%";
+          $("phoneElapsed").textContent="已用 "+elapsed+" 秒";
+          $("phoneButton").querySelector("span").textContent="预览 "+percent+"%";
+        }catch{
+          if(generation!==phoneRun)return;
+          $("phoneElapsed").textContent="正在更新进度…";
+        }
+        progressTimer=setTimeout(()=>trackPreview(generation),500);
+      }
+      async function beginPhone(replace=false){
+        if(!project || (replace ? $("phoneConversion").hidden || original.disabled : phoneMode!=="off"))return;
+        const generation=++phoneRun,preview=!replace&&proxy.checked;
+        if(replace)original.checked=true;
+        phoneDisplay("preparing");
+        phoneMessage("正在准备加密连接…");
+        try{
+          const info=await bridge(replace?"phoneUseOriginal":"phoneStart",{preview,renew:$("phoneRenew").checked});
+          if(generation!==phoneRun)return;
+          phoneDisplay("pair");
+          $("phoneQR").src=info.image;
+          $("phonePin").textContent=info.pin;
+          showCertificate(info);
+          phoneMessage("HTTPS · "+info.host+" · "+(preview?"现在可以扫码":"直接播放原片"));
+          if(preview){
+            $("phoneConversion").hidden=false;
+            $("phoneBar").value=0;
+            $("phonePercent").textContent="0%";
+            $("phonePhase").textContent="正在生成 720p 预览";
+            $("phoneElapsed").textContent="已用 0 秒";
+            trackPreview(generation);
+          }
+          phoneDialog.scrollTop=0;
+        }catch(e){
+          if(generation!==phoneRun)return;
+          phoneDisplay("off");
+          describeQuality();
+          phoneMessage(String(e.message||e),true);
+        }
+      }
+      $("phoneStart").onclick=()=>beginPhone();
+      $("phoneDirect").onclick=()=>beginPhone(true);
+      function cleanPhoneShapes(list){
+        if(!Array.isArray(list) || list.length>64) return null;
+        const shapes=[], valid=n=>Number.isFinite(n) && n>=0 && n<=1;
+        let total=0;
+        for(const item of list){
+          if(!item || !["rect","circle","arrow","pen"].includes(item.type))return null;
+          const s={type:item.type,color:"#ff4d4f"};
+          if(s.type==="pen"){
+            if(!Array.isArray(item.points)||item.points.length<2||(total+=item.points.length)>8000)return null;
+            s.points=[];
+            for(const p of item.points){
+              if(!p || !valid(p.x) || !valid(p.y))return null;
+              s.points.push({x:p.x,y:p.y});
+            }
+          }else{
+            for(const k of ["x1","x2","y1","y2"]){
+              if(!valid(item[k]))return null;
+              s[k]=item[k];
+            }
+          }
+          shapes.push(s);
+        }
+        return shapes;
+      }
+      window.phoneExchange=async(session,r)=>{
+        const error=message=>JSON.stringify({error:message});
+        if(!project || session!==project || document.body.classList.contains("blocked"))return error("Mac 正在切换视频");
+        const response=(full=false)=>JSON.stringify({
+          revision:phoneRevision,position:stepTarget ?? position,
+          ...(full?{name:state.videoName,fps:nativeRate,duration:video.duration,
+             defaultKind,kinds:Array.from(kind.options,o=>o.value)}:{}),
+          ...(full||r.revision!==phoneRevision?{
+            notes:state.notes.map(({id,time,seconds,frame,endTime,status,kind,text,shapes})=>
+              ({id,time,seconds,frame,endTime,status,kind,text,shapes})),
+            subtitles:state.subtitles.map(({start,end,text})=>({start,end,text}))
+          }:{})
+        });
+        if(r.op==="init")return response(true);
+        if(r.op==="sync")return response();
+        if(busyAdding || state.drawing || scrub)return error("Mac 正在操作，请稍后重试");
+        const validFrame=Number.isInteger(r.frame) && r.frame>=0 && r.frame<=frameOf(lastTime());
+        if(r.op==="handoff"){
+          if(!validFrame || editingId!=null || hasContent() || inPoint!=null)return error("请先处理 Mac 上的草稿或编辑");
+          video.pause();leaveNote();
+          await seekTo(r.frame/nativeRate);
+          if(session!==project)return error("视频已切换");
+          if(Math.abs(frameOf(position)-r.frame)>1)return error("Mac 正在定位画面，请重试");
+          toast("已接续 iPhone 的播放位置");
+          return response();
+        }
+        if(typeof r.uid!=="string" || !/^[A-Za-z0-9-]{16,72}$/.test(r.uid))return error("操作编号无效");
+        if(!receipts.has(r.uid)){
+          if(r.op==="add"){
+            const shapes=cleanPhoneShapes(r.shapes),text=typeof r.text==="string"?r.text.trim():"";
+            if(!validFrame || !shapes || text.length>4000 || (!text&&!shapes.length) ||
+               !Array.from(kind.options).some(o=>o.value===r.kind))return error("请检查批注时间、内容和标注数量");
+            const t=r.frame/nativeRate;
+            state.notes.push({id:state.nextId++,time:timecode(t),seconds:Number(t.toFixed(6)),frame:r.frame,
+              kind:r.kind,text:text||"（见画面标注位置）",status:"open",mark:primaryMark(shapes),shapes,
+              transcript:transcriptAt(t,null),shot:null});
+          }else if(r.op==="status"){
+            const n=noteViews.get(r.id)?.note;
+            if(!n || n.status!==r.previous || !["done","open"].includes(r.status) || r.previous===r.status)
+              return error("这条批注已改变，请刷新后再试");
+            if(n.id===editingId)return error("Mac 正在编辑这条批注");
+            n.status=r.status;
+          }else return error("无法识别的操作");
+          receipts.add(r.uid);
+          if(r.op==="add" && state.filter==="done")document.querySelector('[data-filter="open"]').click();
+          else renderNotes();
+        }
+        // A retry (including a lost response) must never insert a second note.
+        try{await flush(true)}catch{return error("Mac 保存失败，请检查后重试")}
+        if(project!==session)return error("视频已切换");
+        return response();
+      };
       function cleanSession(){
+        if(phoneDialog.open)phoneDialog.close();
+        resetPhone();
         clearTimeout(delayed);
         clearTimeout(toast._t);
         $("toast").classList.remove("show");
@@ -1384,7 +1646,7 @@
         menuOpen(false);
         ++motion; ++seekSerial;
         pausedPromise=Promise.resolve();
-        dirty=needsFull=retryImages=false;pending=delayed=null;
+        dirty=needsFull=retryImages=retryIndex=false;pending=delayed=null;
         refreshShots.clear();
         clearDeletion();
         completedBatch.clear();
@@ -1411,7 +1673,7 @@
         Object.assign(state,{videoName:"",objectUrl:null,subtitles:[],notes:[],nextId:1,
           filter:"all",activeNoteId:null,shapes:[],drawing:null});
         project="";position=0;lastFrame=-1;lastProgress=-1;
-        video.readyState=0;video.duration=0;video.seeking=false;
+        video.readyState=0;video.duration=0;setSeeking(false);
         subEnds=[];lastSub=undefined;
         input.disabled=true;
         restoreDraft(null);
@@ -1427,7 +1689,7 @@
         document.querySelector('[data-filter="all"]').click();
         showPlaying(false);status("");syncSubtitleTools();paintTime(0);redraw();
       }
-      window.useCaptions=text=>{ loadSubtitleText(text); return state.subtitles.length; };
+      window.useCaptions=(text,id=project)=>id===project ? loadSubtitleText(text) : 0;
       window.setMovieEngine=(meta,fps,duration,ratio)=>{
         if(!project)return;
         nativeRate=fps;
@@ -1474,7 +1736,7 @@
         if(editing) selectNote(noteViews.get(editingId).note,true);
         return true;
       };
-      const controls=["btnPlay","btnPrevF","btnNextF","btnAddNote","btnSaveFolder","btnCopyAI","btnDownloadJson","btnReveal","btnSearch","btnCompare","btnMute","volumeSlider"];
+      const controls=["phoneButton","btnPlay","btnPrevF","btnNextF","btnAddNote","btnSaveFolder","btnCopyAI","btnDownloadJson","btnBackup","btnReveal","btnSearch","btnCompare","btnMute","volumeSlider"];
       $("btnOpenVideo").onclick=$("emptyDrop").onclick=()=>run("open");
       $("btnOpenSrt").onclick=()=>run("subtitles");
       $("btnClearCache").onclick=()=>run("closeMovie");
@@ -1482,24 +1744,35 @@
         const session=project;
         try{
           await flush(true);
-          if(project===session && !retryImages) toast("已保存审片记录");
+          if(project===session && !retryImages && !retryIndex) toast("已保存审片记录");
         }catch(e){report(e)}
       };
       $("btnReveal").onclick=async()=>{
         const session=project;
         try{await flush(true);if(project===session) await bridge("reveal")}catch(e){report(e)}
       };
-      $("btnCopyAI").onclick=async()=>{
-        if(!state.notes.length) return toast("请先添加批注");
-        try{await flush();await bridge("copy");toast("已复制完整修改单")}catch(e){report(e)}
-      };
-      $("btnDownloadJson").onclick=async()=>{
-        if(!state.notes.length&&!captureDraft()&&!dirty) return toast("请先添加批注");
+      async function shareNotes(action){
+        const session=project;
         try{
+          // Wait for any pending screenshot. A failed local save must still allow recovery.
           if(pending) await pending.catch(()=>{});
-          if(await bridge("export",{raw:serialize()})) toast("已导出审片副本");
+          if(!session || session!==project)return;
+          const backup=action==="backup";
+          if(busyAdding || state.drawing) return toast("正在标注，请稍后重试");
+          if(!backup && editingId!=null) return toast("请先保存或取消当前编辑，再分享待改意见");
+          const count=state.notes.filter(n=>n.status!=="done").length;
+          if(!backup && !count)return toast(hasContent()?"草稿还没提交，当前没有待改意见":"当前没有待改意见");
+          if(backup && !state.notes.length && !captureDraft() && !Object.keys(verified).length)
+            return toast("当前没有可备份的记录");
+          const excluded=hasContent()?"，未提交的草稿已跳过":"";
+          const sent=await bridge(action,{raw:serialize(),refreshShots:[...refreshShots]});
+          if(sent && session===project)
+            toast(backup?"已备份全部记录":(action==="copy"?"已复制 ":"已导出 ")+count+" 条待改意见"+excluded);
         }catch(e){report(e)}
-      };
+      }
+      $("btnCopyAI").onclick=()=>shareNotes("copy");
+      $("btnDownloadJson").onclick=()=>shareNotes("export");
+      $("btnBackup").onclick=()=>shareNotes("backup");
       window.appToast=toast;
       window.draggingFiles=on=>{
         const overlay=$("dropOverlay");

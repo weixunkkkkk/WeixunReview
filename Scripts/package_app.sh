@@ -64,6 +64,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleDisplayName</key><string>微醺审片台</string>
     <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSLocalNetworkUsageDescription</key><string>开启手机审片时，允许配对的 iPhone 加密访问当前视频和批注。</string>
     <key>NSPrincipalClass</key><string>NSApplication</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.video</string>
     <key>CFBundleURLTypes</key><array><dict>

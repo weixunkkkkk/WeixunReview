@@ -65,8 +65,17 @@ public struct HistoryItem:Codable {
         stamp=FileStamp.read(store.movie)
         fps=store.fps
     }
-    public mutating func update(_ session:String, readyShots:[Int]?=nil) throws {
+    public mutating func update(_ session:String, readyShots:[Int]?=nil, matching media:(duration:Double,fps:Double)?=nil) throws {
         var state=try JSONDecoder().decode(Session.self,from:Data(session.utf8))
+        if let media {
+            // Imported records may have no known duration. Check the actual interval ends,
+            // including legacy indexes where only the formatted end time was cached.
+            let last=state.notes.map{$0.endSeconds ?? $0.seconds}.max() ?? 0
+            guard (duration==0 || abs(media.duration-duration)<0.15),
+                  last<=media.duration+0.03,abs(media.fps-fps)<0.12 else {
+                throw Issue("所选视频与原记录的时长或帧率不匹配，未更改关联")
+            }
+        }
         if let readyShots {
             let ready=Set(readyShots)
             for i in state.notes.indices {
@@ -122,6 +131,15 @@ public final class ReviewLibrary {
         }
         loaded=true
     }
+    /// On return to the library, read a concurrently changed index without
+    /// merging stale in-memory entries or undoing another window's deletions.
+    public func refreshForHome() throws {
+        guard loaded,FileStamp.read(file) != indexStamp else{return}
+        let updated=ReviewLibrary(root:root)
+        try updated.open()
+        index=updated.index
+        indexStamp=updated.indexStamp
+    }
     public func items() throws -> [HistoryItem] {
         try open()
         return index.sorted{$0.lastSeen>$1.lastSeen}
@@ -131,9 +149,37 @@ public final class ReviewLibrary {
         guard let e=index.first(where:{$0.id==id}) else{throw Issue("本机找不到该审片记录")}
         return e
     }
-    public func find(_ movie:URL)throws->HistoryItem? {
+    // A moved movie can have several review folders. A card or deep link always
+    // identifies one of those folders, even when another entry was saved later.
+    public func find(_ movie:URL, selected:HistoryItem?=nil, relinking:Bool=false)throws->HistoryItem? {
         try open()
-        return index.first{$0.video.standardizedFileURL.path==movie.standardizedFileURL.path}
+        let path=movie.standardizedFileURL.path
+        if let selected {
+            let current=try item(selected.id)
+            guard current.folder==selected.folder,current.video==selected.video,
+                  current.stamp==selected.stamp,current.removed==selected.removed,
+                  relinking || current.video.standardizedFileURL.path==path else {
+                throw Issue("关联已变更，请重新打开记录")
+            }
+            if relinking && index.contains(where:{$0.id != current.id && $0.video.standardizedFileURL.path==path}) {
+                throw Issue("所选视频已关联其他记录")
+            }
+            return current
+        }
+        guard !relinking else {throw Issue("请选择需要重新关联的记录")}
+        let matches=index.filter{$0.video.standardizedFileURL.path==path}
+        guard matches.count<=1 else {throw Issue("此视频关联了多份审片记录，请从首页选择要打开的记录")}
+        return matches.first
+    }
+    // Recheck on the serial storage queue immediately before committing. Never
+    // recreate an entry removed while its movie or review folder was loading.
+    public func saveOpened(_ entry:HistoryItem, replacing original:HistoryItem?, relinking:Bool=false) throws {
+        let current=try find(entry.video,selected:original,relinking:relinking)
+        guard current?.id==original?.id,
+              original==nil || (entry.id==original?.id && entry.folder==original?.folder) else {
+            throw Issue("审片记录已变化，请从首页重新打开")
+        }
+        try put(entry)
     }
     public func put(_ item:HistoryItem)throws{
         try open()

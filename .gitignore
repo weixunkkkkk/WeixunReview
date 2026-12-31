@@ -47,3 +47,16 @@ PlaybackChecks/
 *.[mM][xX][fF]
 *.[sS][rR][tT]
 *.[vV][tT][tT]
+
+# Per-device identities, pairing sessions and local QA artifacts
+*.crt
+*.der
+*.pfx
+*.mobileconfig
+*.keychain*
+ticket.json
+phone-run-*/
+手机审片证书/
+*.har
+*.trace
+*.patch

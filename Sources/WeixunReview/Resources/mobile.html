@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>微醺审片台</title>
+<link rel="stylesheet" href="/mobile.css">
+<script defer src="/drawing.js"></script>
+<script defer src="/mobile.js"></script>
+</head>
+<body>
+<section id="gate">
+<form id="pair">
+<svg class="brand-mark" viewBox="0 0 40 36" aria-hidden="true">
+          <defs>
+            <linearGradient id="filmLight" x1=".14" y1="1" x2=".85" y2=".15"><stop stop-color="#9581ff"/><stop offset="1" stop-color="#dacaff"/></linearGradient>
+            <linearGradient id="cutLight" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#ffbe98"/><stop offset="1" stop-color="#ff856e"/></linearGradient>
+          </defs>
+          <path d="M1.6 9.4Q.4 5 4.8 5h4.4q2.7 0 3.4 3.1l4.1 16-4.9 6q-3.4 3.2-4.8-1.4Z" fill="url(#filmLight)"/>
+          <path d="m11.7 30.1 6-22Q18.4 5 21.6 5h5.9l-6.3 22.8Q20.5 31 17.4 31H9.8q1.3 0 1.9-.9Z" fill="url(#filmLight)"/>
+          <path d="M30.6 6.6c.4-1.4 1.8-1.8 2.6-.6l6 9.3a3.2 3.2 0 0 1-.9 4.4L25.7 30.3c-1.1.9-2.5.1-2.1-1.3Z" fill="url(#cutLight)"/>
+        </svg>
+<h1>微醺审片台</h1>
+<p>输入 Mac 上的 6 位配对码</p>
+<input type="text" id="pin" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required aria-label="六位配对码" placeholder="······" autocapitalize="off">
+<button id="connect" type="submit" class="solid">连接 Mac</button>
+<progress id="previewMeter" max="100" value="0" aria-label="720p 预览进度" hidden></progress>
+<p id="help" role="status">仅限同一 Wi-Fi · HTTPS 加密</p>
+<button type="button" id="cancelPreview" hidden>断开连接</button>
+</form>
+</section>
+<main id="app" hidden>
+<header>
+  <div id="heading"><button id="leave" aria-label="断开连接" data-icon="exit"></button><strong id="name"></strong></div>
+  <button id="connection" title="同步状态" aria-live="polite"><i></i><span>已加密</span></button>
+  <button id="theme" data-icon="moon" aria-label="切换外观"></button>
+</header>
+<section id="player">
+  <div id="stage">
+    <video id="movie" playsinline preload="auto" disablepictureinpicture disableremoteplayback controlslist="nodownload noremoteplayback"></video>
+    <canvas id="ink" aria-label="视频标注"></canvas>
+    <button id="expand" data-icon="expand" aria-label="展开画面"></button>
+    <span id="mediaError" role="status" hidden></span>
+  </div>
+  <div id="caption"></div>
+  <div id="scrub"><div id="line"><div id="fill"></div><div id="dots"></div></div>
+    <input id="seek" type="range" min="0" max="1" step="1" value="0" aria-label="定位视频">
+  </div>
+  <div id="transport">
+    <button id="tc" aria-label="在 Mac 接着看" title="在 Mac 接着看"><b id="clock">00:00.00</b><small id="duration"></small></button>
+    <button id="prev" data-icon="prev" aria-label="上一帧"></button><button id="play" data-icon="play" aria-label="播放"></button><button id="next" data-icon="next" aria-label="下一帧"></button>
+    <button id="rate">1×</button><button id="draw" data-icon="draw" aria-label="画面标注" aria-pressed="false"></button>
+  </div>
+  <div id="tools" hidden>
+    <button data-icon="rect" data-tool="rect" aria-pressed="true" aria-label="方框"></button><button data-icon="circle" data-tool="circle" aria-label="圈选"></button><button data-icon="arrow" data-tool="arrow" aria-label="箭头"></button><button data-icon="pen" data-tool="pen" aria-label="画笔"></button>
+    <button id="undo" data-icon="undo" aria-label="撤回一笔"></button>
+    <button id="drawDone">完成</button>
+  </div>
+</section>
+<section id="review">
+  <div id="filters" role="group" aria-label="筛选批注"><button data-filter="all" aria-pressed="true">全部</button><button data-filter="open">待改</button><button data-filter="done">已完成</button><button id="handoff" data-icon="desktop" aria-label="在 Mac 接着看"></button></div>
+  <div id="list"></div>
+  <form id="composer">
+    <div id="draft" hidden><button type="button" id="goDraft"></button><select id="kind" aria-label="批注分类"></select><button type="button" id="discard" aria-label="清空草稿" data-icon="close"></button></div>
+    <div id="write"><textarea id="input" aria-label="写批注" rows="1" maxlength="4000" placeholder="写下这一帧的修改意见…"></textarea><button id="send" class="solid" data-icon="send" aria-label="提交批注" type="submit" disabled></button></div>
+  </form>
+</section>
+</main>
+<section id="reconnect" role="alert">
+  <h2>连接已中断</h2><p>请检查 Mac 的共享状态和 Wi-Fi。连接恢复后会自动继续。</p>
+  <button id="forget">关闭此页</button><button id="retry" class="solid">重试连接</button>
+</section>
+<div id="toast" role="status"></div>
+<dialog id="confirm"><h2></h2><p></p><form method="dialog"><button value="cancel">取消</button><button id="accept" class="solid" value="ok">确认</button></form></dialog>
+</body>
+</html>

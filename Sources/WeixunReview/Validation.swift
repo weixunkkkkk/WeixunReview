@@ -64,6 +64,32 @@ extension ReviewApp {
             try FileManager.default.createSymbolicLink(at:target.deletingPathExtension().appendingPathExtension("srt"),withDestinationURL:src.deletingPathExtension().appendingPathExtension("srt"))
             qaLog("QA root "+dir.path)
             film.player.isMuted=true
+            if let path=ProcessInfo.processInfo.environment["REVIEW_PHONE_QA"] {
+                try await checkPhone(src,dir,URL(fileURLWithPath:path,isDirectory:true))
+                qaLog("QA COMPLETE")
+                exit(0)
+            }
+            if let sample=ProcessInfo.processInfo.environment["REVIEW_VISIBLE_STREAM"] {
+                let stream=dir.appendingPathComponent("Visible.mkv")
+                try FileManager.default.createSymbolicLink(at:stream,withDestinationURL:URL(fileURLWithPath:sample))
+                window.setContentSize(NSSize(width:880,height:540))
+                if let bounds=window.screen?.visibleFrame {
+                    window.setFrameOrigin(NSPoint(x:bounds.maxX-window.frame.width,y:bounds.minY))
+                }
+                // Unoccluded playback has separate renderer metrics. Never make
+                // the QA window key or receive clicks meant for the user's work.
+                window.orderFrontRegardless()
+                await delay(320)
+                try await checkStream(stream)
+                window.orderOut(nil)
+                qaLog("QA COMPLETE")
+                exit(0)
+            }
+            if ProcessInfo.processInfo.environment["REVIEW_FLOW"]=="1" {
+                try await checkWorkflow(src,dir)
+                qaLog("QA COMPLETE")
+                exit(0)
+            }
             await switchMovie(target)
             try require(store?.folder.deletingLastPathComponent().standardizedFileURL.path==dir.standardizedFileURL.path,"isolation")
             try await waitForPage("ccText.textContent.includes('字幕 ') && subtitleBar.textContent.trim().length > 0 && !subtitleBar.textContent.includes('（此处无口播）') && kindSelect.value==='画面/位置调整'")
@@ -154,6 +180,9 @@ extension ReviewApp {
             qaLog("PASS shutdown flush, separate draft, reopen, status and overlay")
             await delay(380)
             try await pagePicture(dir.appendingPathComponent("with-note.png"))
+            // The reopened text belongs to frame 363. Explicitly clear that draft
+            // before authoring fresh notes on the next twenty frames.
+            _=try await probe("noteInput.value='';noteInput.dispatchEvent(new Event('input'))")
             for i in 1...20 {
                 _=try await probe("btnNextF.click()")
                 await delay(150)
@@ -173,17 +202,31 @@ extension ReviewApp {
             _=try await probe("document.querySelector('[data-filter=open]').click();btnCompleteAll.click()")
             try await waitForPage("""
             saveState.textContent==='已自动保存' && btnCompleteAll.classList.contains('undo') &&
-            !document.querySelector('.note-card:not([hidden])') && document.querySelectorAll('.timeline-dot.done').length===21
+            !document.querySelector('.note-card:not([hidden]),.timeline-dot:not([hidden])') && document.querySelectorAll('.timeline-dot.done').length===21
             """)
             let completed=try batchNotes() as! [[String:Any]]
             try require(completed.count==21 && completed.allSatisfy{$0["status"] as? String=="done"},"batch status on disk")
-            try require(try String(contentsOf:review.appendingPathComponent("REVIEW.md")).contains("待改条数：0 / 总计 21"),"batch markdown")
+            let emptySheet=try String(contentsOf:review.appendingPathComponent("REVIEW.md"))
+            try require(emptySheet.contains("待改条数：0") && !emptySheet.contains("## #"),"completed notes leaked into Markdown")
+            reviewPasteboard.clearContents()
+            reviewPasteboard.setString("keep",forType:.string)
+            testExportFolder=dir.appendingPathComponent("empty")
+            try FileManager.default.createDirectory(at:testExportFolder!,withIntermediateDirectories:false)
+            _=try await probe("""
+            await btnCopyAI.onclick();
+            await btnDownloadJson.onclick();
+            if(exportCount.textContent!=='0 条'||toast.textContent!=='当前没有待改意见')throw Error('empty delivery');
+            """)
+            try require(reviewPasteboard.string(forType:.string)=="keep","empty copy replaced pasteboard")
+            try require(try FileManager.default.contentsOfDirectory(atPath:testExportFolder!.path).isEmpty,"unexpected empty export")
+            testExportFolder=nil
             _=try await probe("btnCompleteAll.click()")
             try await waitForPage("saveState.textContent==='已自动保存' && document.querySelectorAll('.note-card:not([hidden])').length===20")
             try require(try batchNotes()==beforeBatch && FileStamp.read(review.appendingPathComponent("shots/1.jpg"))==originalShot,"batch undo changed notes or screenshot")
             qaLog("PASS complete 20 open, preserve 1 done, filter, timeline, JSON, Markdown and undo")
             _=try await probe("document.querySelector('[data-filter=done]').click()")
             try await waitForPage("document.querySelectorAll('.note-card:not([hidden])').length===1")
+            try await checkDelivery(dir,review)
             await switchMovie(nil)
             await delay(700)
             try await waitForMotionCleanup()
@@ -254,6 +297,41 @@ extension ReviewApp {
             qaLog("State \(String(describing:d))")
             exit(2)
         }
+    }
+    private func checkDelivery(_ dir:URL,_ review:URL) async throws {
+        let fm=FileManager.default
+        defer {testExportFolder=nil;reviewPasteboard.releaseGlobally()}
+        let parent=dir.appendingPathComponent("pending")
+        try fm.createDirectory(at:parent,withIntermediateDirectories:false)
+        testExportFolder=parent
+        _=try await probe("btnMore.click()")
+        try await pagePicture(dir.appendingPathComponent("delivery.png"))
+        _=try await probe("""
+        if(moreActions.hidden || moreActions.getBoundingClientRect().bottom>innerHeight ||
+           exportCount.textContent!=='20 条') throw Error('pending count or menu bounds');
+        btnMore.click();
+        await btnCopyAI.onclick();
+        await btnDownloadJson.onclick();
+        if(toast.textContent!=='已导出 20 条待改意见')throw Error(toast.textContent);
+        """)
+        let output=parent.appendingPathComponent(review.lastPathComponent)
+        let sheet=try String(contentsOf:output.appendingPathComponent("REVIEW.md"))
+        try require(reviewPasteboard.string(forType:.string)==sheet && !sheet.contains("测试替换特写") && sheet.contains("实测20"),"copy mismatch")
+        func ids(_ folder:URL) throws -> Set<Int> {
+            let data=try Data(contentsOf:folder.appendingPathComponent("notes.json"))
+            let json=try JSONSerialization.jsonObject(with:data) as! [String:Any]
+            return Set((json["notes"] as! [[String:Any]]).compactMap{$0["id"] as? Int})
+        }
+        try require(try ids(output)==Set(2...21),"wrong exported notes")
+        let files=try fm.contentsOfDirectory(atPath:output.appendingPathComponent("shots").path)
+        try require(Set(files)==Set((2...21).map{"\($0).jpg"}),"wrong exported screenshots")
+        let backup=dir.appendingPathComponent("backup")
+        try fm.createDirectory(at:backup,withIntermediateDirectories:false)
+        testExportFolder=backup
+        _=try await probe("await btnBackup.onclick()")
+        try require(try ids(backup.appendingPathComponent(review.lastPathComponent))==Set(1...21),"incomplete backup")
+        try require(try ids(review)==Set(1...21),"local history changed")
+        qaLog("PASS empty export and clipboard preserved, 20 pending notes and JPEGs, 21 original and backup notes")
     }
     private func waitForMotionCleanup() async throws {
         try await waitForPage("window.reviewMotion.settled && !document.querySelector('.fx-burst, .fx-mirror, .fx-liquid') && document.documentElement.dataset.palette===document.documentElement.dataset.theme")
@@ -453,6 +531,108 @@ extension ReviewApp {
         try require(try ReviewLibrary(root:lib.root).items().isEmpty && recentPaths.isEmpty,"single removal")
         qaLog("PASS real confirmation cancel, select all, filter isolation, Escape, batch and single deletion, recent menu, original movie retained")
     }
+    private func checkWorkflow(_ source:URL,_ dir:URL) async throws {
+        let lib=library,fm=FileManager.default
+        let clip=dir.appendingPathComponent("Flow.mp4")
+        try fm.copyItem(at:source,to:clip)
+        let valid=dir.appendingPathComponent("Flow.srt"),invalid=dir.appendingPathComponent("invalid.srt")
+        try "1\n00:00:00,000 --> 00:00:03,000\n第一句\n\n2\n00:00:01,000 --> 00:00:04,000\n重叠句\n\n3\n00:00:05,000 --> 00:00:06,000\n末句".write(to:valid,atomically:true,encoding:.utf8)
+        try "1\n00:00:03,000 --> 00:00:03,000\n无效".write(to:invalid,atomically:true,encoding:.utf8)
+        await switchMovie(clip,caption:invalid)
+        try require(srtURL==valid,"invalid caption replaced matching SRT")
+        await attach(invalid)
+        try require(srtURL==valid,"invalid replacement changed caption URL")
+        try await waitForPage("ccText.textContent.includes('3') && subtitleBar.textContent==='第一句'")
+        _=try await probe("nextCue.click()")
+        try await waitForPage("tcDisplay.textContent==='00:01.00' && subtitleBar.textContent==='重叠句' && videoBox.getAttribute('aria-busy')==='false'")
+        let saved="saveState.textContent==='已自动保存'"
+        _=try await probe("""
+        window.drawTest=()=>{
+          const r=drawCanvas.getBoundingClientRect();
+          for(const [type,x] of [['pointerdown',0.1],['pointerup',0.4]])
+            drawCanvas.dispatchEvent(new PointerEvent(type,{pointerId:3,button:0,clientX:r.left+x*r.width,clientY:r.top+x*r.height}));
+        };
+        drawTest();
+        if(!drawCanvas.classList.contains('marked')) throw Error('no completed stroke');
+        noteInput.value='锁在第一秒';noteInput.dispatchEvent(new Event('input'));noteInput.blur();
+        nextCue.click();
+        """)
+        try await waitForPage(saved+" && tcDisplay.textContent==='00:05.00' && composerTc.textContent==='00:01.00' && !drawCanvas.classList.contains('marked') && !draftTime.disabled")
+        guard let folder=store?.folder,let active=currentID else{throw Issue("no editor")}
+        try await pagePicture(dir.appendingPathComponent("draft-away.png"))
+        await switchMovie(nil)
+        await openEntry(active)
+        try await waitForPage("tcDisplay.textContent==='00:01.00' && noteInput.value==='锁在第一秒' && drawCanvas.classList.contains('marked') && videoBox.getAttribute('aria-busy')==='false'")
+        _=try await probe("nextCue.click()")
+        try await waitForPage("tcDisplay.textContent==='00:05.00' && videoBox.getAttribute('aria-busy')==='false'")
+        _=try await probe("noteInput.focus();await btnAddNote.onclick()")
+        try await waitForPage(saved+" && totalCount.textContent==='1'")
+        let doc=folder.appendingPathComponent("notes.json")
+        let json=try JSONSerialization.jsonObject(with:Data(contentsOf:doc)) as! [String:Any]
+        let note=(json["notes"] as! [[String:Any]])[0]
+        try require(note["frame"] as? Int==30 && (note["transcript"] as? [String:String])?["text"]=="重叠句","draft anchor/transcript")
+        _=try await probe("""
+        document.querySelector('.edit').click();
+        noteInput.value='未保存的修改';noteInput.dispatchEvent(new Event('input'));
+        await btnDownloadJson.onclick();if(!toast.textContent.includes('先保存')) throw Error('stale export');
+        await btnCopyAI.onclick();if(!toast.textContent.includes('先保存')) throw Error('stale copy');
+        cancelEdit.click();
+        document.querySelector('[data-filter=open]').click();
+        document.querySelector('.tc-chip').click();
+        document.querySelector('.check svg path').dispatchEvent(new MouseEvent('click',{bubbles:true}));
+        if(document.querySelector('.note-card:not([hidden]),.timeline-dot:not([hidden])')||drawCanvas.classList.contains('marked'))throw Error('hidden note leaked');
+        document.querySelector('[data-filter=done]').click();
+        """)
+        try await waitForPage(saved+" && document.querySelector('.note-card.done:not([hidden])') && videoBox.getAttribute('aria-busy')==='false'")
+        _=try await probe("noteInput.focus();noteInput.value='第二条';noteInput.dispatchEvent(new Event('input'));await btnAddNote.onclick()")
+        try await waitForPage(saved+" && document.querySelector('.note-card:not([hidden]) .note-text')?.textContent==='第二条'")
+        _=try await probe("""
+        document.querySelector('[data-filter=all]').click();
+        btnCompleteAll.click();
+        document.querySelectorAll('.delete')[1].click();undoDelete.click();btnCompleteAll.click();
+        """)
+        try await waitForPage(saved+" && exportCount.textContent==='1 条' && document.querySelector('.note-card:not(.done) .note-text')?.textContent==='第二条'")
+        qaLog("PASS caption fallback, overlap, draft frame on reopen and submit, overlays, filter, edit guard, nested undo")
+        let disk=dir.appendingPathComponent("Offscreen.mp4")
+        try Data("original".utf8).write(to:disk)
+        var offline=HistoryItem(store:ReviewStore(movie:disk,fps:30))
+        offline.lastSeen=Date.distantPast
+        let missing=offline
+        try fm.moveItem(at:disk,to:dir.appendingPathComponent("Away.mp4"))
+        try await fileTask{
+            let external=ReviewLibrary(root:lib.root)
+            try external.put(missing)
+            for i in 0..<30 {
+                let url=dir.appendingPathComponent("Sample-\(i).mp4")
+                try Data("test".utf8).write(to:url)
+                try external.put(HistoryItem(store:ReviewStore(movie:url,fps:30)))
+            }
+        }
+        let stamp=FileStamp.read(lib.root.appendingPathComponent("history.json"))
+        _=try await probe("await btnSaveFolder.onclick()")
+        try await waitForPage("saveState.textContent.includes('首页未更新')")
+        await switchMovie(nil)
+        try require(store==nil && FileStamp.read(lib.root.appendingPathComponent("history.json"))==stamp,"stale index blocked editor or was overwritten")
+        try await waitForPage("recCount.textContent==='32'")
+        _=try await probe("document.querySelector('[data-mode=missing]').click()")
+        try await waitForPage("libContent.getAttribute('aria-busy')==='false' && recCount.textContent==='1' && document.querySelector('.lib-name').textContent.includes('Offscreen')")
+        _=try await probe("document.querySelector('[data-mode=all]').click();document.querySelector('.library-scroll').scrollTop=450")
+        await openEntry(missing.id,notesOnly:true)
+        await showHistory()
+        try await waitForPage("document.querySelector('.library-scroll').scrollTop>400")
+        var started=false
+        beforeEntryCheck={id in if id==missing.id {started=true;await delay(500)}}
+        let stale=Task{await self.openEntry(missing.id)}
+        for _ in 0..<60 {if started {break};await delay(10)}
+        try require(started,"navigation test did not start")
+        await openEntry(active)
+        await stale.value
+        beforeEntryCheck=nil
+        try require(currentID==active && store?.folder==folder,"old navigation closed the new editor")
+        try await waitForPage("library.hidden && fileName.textContent==='Flow.mp4'")
+        qaLog("PASS index conflict recovery, offscreen missing file, scroll restoration and reverse completion order")
+        await switchMovie(nil)
+    }
     private func checkInteractions(_ source:URL,_ dir:URL,old:HistoryItem) async throws {
         let cut=dir.appendingPathComponent("Interaction-V2.mp4")
         try FileManager.default.createSymbolicLink(at:cut,withDestinationURL:source)
@@ -584,6 +764,14 @@ extension ReviewApp {
         try await waitForPage("btnAddNote.getBoundingClientRect().right<=innerWidth && noteInput.getBoundingClientRect().bottom<innerHeight && getComputedStyle(videoBox).backgroundColor==='rgba(0, 0, 0, 0)'")
         try await waitForPage("btnCompleteAll.offsetWidth>0 && btnCompleteAll.offsetTop===btnCompareTab.offsetTop && btnCompareTab.getBoundingClientRect().right<=innerWidth")
         try await pagePicture(dir.appendingPathComponent("narrow.png"))
+        _=try await probe("""
+        if(composerTc.textContent!=='00:02.00' || draftTime.disabled) throw Error("held draft moved");
+        draftTime.click();
+        """)
+        try await waitForPage("tcDisplay.textContent==='00:02.00' && draftTime.disabled && videoBox.getAttribute('aria-busy')==='false'")
+        _=try await probe("noteInput.focus();press('Enter')")
+        try await waitForPage(saved+" && totalCount.textContent==='5'")
+        try require(try readNotes().last?["frame"] as? Int==60,"held draft submitted on wrong frame")
         _=try await probe("""
         resumeAfterNote.click();speedSelect.value='2.5';speedSelect.dispatchEvent(new Event('change'));
         press('l');press('l')

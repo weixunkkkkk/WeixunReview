@@ -75,6 +75,7 @@ h1{font-weight:650;letter-spacing:.03em;font-size:18px;white-space:nowrap}
 .action-menu{position:absolute;top:calc(100% + 10px);right:0;min-width:216px;background:var(--panel);padding:6px;border-radius:14px;box-shadow:0 14px 48px #0007,0 2px 5px #0003;border:1px solid var(--edge)}
 .action-menu button{width:100%;height:39px;justify-content:flex-start;gap:11px;border-radius:8px}
 .action-menu button:hover:not(:disabled){background:var(--control)}
+#exportCount{color:var(--lav);font-weight:600;font-variant-numeric:tabular-nums}
 .action-menu hr{border:none;border-top:1px solid var(--line);margin:5px 8px}
 #btnClearCache:hover{color:var(--alert)}
 #cacheSize{color:var(--sub);font:11px var(--mono)}
@@ -208,7 +209,13 @@ select{appearance:none;border:none;border-radius:8px;padding:0 30px 0 10px;heigh
 .note-thumb{width:33%;height:auto;max-height:134px;display:block;object-fit:contain;border-radius:5px;background:#0d0d11}
 .composer{flex:none;border-top:1px solid var(--line);padding:16px var(--sidepad) var(--sidepad);background:var(--dock)}
 .composer-meta{justify-content:space-between;margin-bottom:13px;gap:10px}
-.at-time{gap:7px;color:var(--lav)}
+#draftTime{gap:7px;color:var(--lav);background:transparent;border:0;padding:0;height:auto;opacity:1}
+#draftTime:disabled{cursor:default}
+#videoBox[aria-busy="true"] #drawCanvas{cursor:progress}
+#draftTime:enabled .icon{display:none}
+#draftTime:enabled:before{content:"返回";font-size:11px;font-weight:600}
+#draftTime:enabled .composer-tc{text-decoration:underline dashed;text-underline-offset:4px}
+#draftTime:enabled:hover .composer-tc{text-decoration-style:solid}
 .composer-tc{font:600 15px var(--mono)}
 .category select{background-color:var(--raised);font-weight:500;font-size:13px;height:32px}
 .category:hover select{background-color:var(--control)}
@@ -539,7 +546,7 @@ body.saving .shell:after{content:"正在保存批注…";position:fixed;backgrou
 .resume-toggle input:before{content:"";position:absolute;top:3px;left:3px;border-radius:50%;width:9px;height:9px;background:#fff}
 .resume-toggle input:checked:before{left:13px;background:var(--on-lav)}
 .composer-meta,.composer-foot{gap:6px}
-.at-time{gap:4px}
+#draftTime{gap:4px}
 .at-time .icon{width:15px}
 .composer-tc{font-size:13px}
 .range-buttons{display:flex;gap:2px}
@@ -567,6 +574,49 @@ body.saving .shell:after{content:"正在保存批注…";position:fixed;backgrou
 #btnMute[aria-pressed=true]{color:var(--peach)}
 #btnMute[aria-pressed=true] .audible,#btnMute[aria-pressed=false] .silent{display:none}
 .caption-strip{min-height:50px}
+#phoneButton[data-active]{background:var(--ok-bg);color:var(--green);position:relative}
+#phoneButton[data-active]::after{content:"";height:7px;width:7px;border-radius:50%;background:var(--green);position:absolute;right:2px;top:3px}
+#phoneDialog{width:min(504px,94vw);max-height:90vh;overflow:auto}
+#phoneDialog .dialog-top{margin:0 0 6px}
+#phoneMovie{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:13px;color:var(--sub)}
+#phoneSetup p,#phonePair p,#phoneGuide p,#phoneReset p{font-size:13px;color:var(--soft);line-height:1.6;margin:8px 0}
+#phoneChoices{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin:15px 0 10px}
+#phoneChoices label{cursor:pointer;display:grid;grid-template-columns:16px 1fr;gap:4px 9px;padding:13px 11px;
+  border-radius:12px;border:1px solid var(--edge);font-weight:600;align-items:center}
+#phoneChoices input{accent-color:var(--lav);width:16px;height:16px;margin:0}
+#phoneChoices small{grid-column:2;color:var(--sub);font:400 12px/1.55 var(--ui)}
+#phoneChoices label:has(:checked){background:var(--tint);color:var(--lav2);border-color:var(--lav)}
+#phoneChoices label:has(:checked) small{color:var(--soft)}
+#phoneChoices label:has(:disabled){cursor:default;opacity:.6}
+#phoneConversion{margin:14px 0 10px;padding:12px 14px;background:var(--raised);border-radius:12px}
+#phoneConversion>div{display:flex;justify-content:space-between;align-items:center;gap:8px}
+#phonePercent{font:600 15px/1.3 var(--mono);color:var(--lav2)}
+#phoneElapsed{font-size:12px;color:var(--soft);font-variant-numeric:tabular-nums}
+#phoneBar{appearance:none;-webkit-appearance:none;border:none;background:var(--edge);width:100%;display:block;height:6px;border-radius:3px;overflow:hidden;margin:11px 0 8px}
+#phoneBar::-webkit-progress-bar{background:transparent}
+#phoneBar::-webkit-progress-value{background:var(--lav);border-radius:3px;transition:width .25s ease-out}
+#phoneDirect{height:28px;padding:0 6px;color:var(--lav2);font-size:12px}
+#phoneDirect:hover{background:var(--tint)}
+@media(max-height:620px){#phoneQR{width:148px;height:148px}#phoneDialog{padding-top:14px}
+ #phonePair{margin-top:6px}#phoneConversion{padding:9px 12px;margin:8px 0}#phoneInfo{margin:6px 0}}
+#phoneDialog details{border-top:1px solid var(--edge);padding:10px 0 0;margin-top:15px}
+#phoneDialog summary{cursor:pointer;color:var(--lav2);font-size:13px}
+#phonePair{display:flex;align-items:center;gap:21px;margin:13px 0 7px}
+#phoneQR{background:white;border-radius:12px;padding:12px;border:1px solid var(--line);image-rendering:pixelated}
+#phonePin{font:650 26px var(--mono);letter-spacing:.13em;color:var(--lav2)}
+#phoneFingerprint{display:block;user-select:text;overflow-wrap:anywhere;margin-top:8px;font:11px/1.5 var(--mono);color:var(--sub)}
+#phoneHide{background:var(--raised)}
+#phoneCert{background:var(--tint);color:var(--lav2);font-size:13px;max-width:100%}
+#phoneGuide summary{font-weight:600}
+#phoneInfo{font-size:13px;color:var(--green);margin:14px 0;line-height:1.6}
+#phoneInfo.warning{color:var(--alert)}
+.phoneButtons{display:flex;justify-content:flex-end;gap:10px;position:sticky;bottom:-24px;
+  background:var(--panel);margin:10px 0 -24px;padding:10px 0 20px;border-top:1px solid var(--line)}
+#phoneDialog:has(#phoneGuide[open]) #phoneInfo{margin-bottom:4px}
+#phoneDialog{scroll-padding-bottom:72px}
+#phoneReset label{display:flex;gap:6px;align-items:center;font-size:13px}
+#phoneReset input{width:16px;height:16px;accent-color:var(--lav)}
+#phoneStop{background:var(--alert-bg);color:var(--alert);font-weight:600}
 #shortcuts{width:min(760px,94vw);max-height:92vh;overflow:auto}
 .key-grid{display:grid;grid-template-columns:1fr 1fr;gap:28px}
 .key-row{min-height:36px}
@@ -604,6 +654,7 @@ body.saving .shell:after{content:"正在保存批注…";position:fixed;backgrou
       <div class="file-actions">
         <button id="btnOpenVideo" title="选择视频" aria-label="选择视频"><svg class="icon i-folder" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 17.5V6a2 2 0 0 1 2-2h4l3 3h7q2 0 2 2v1M3 18l2-6q.35-1 1.5-1H21a1 1 0 0 1 1 1.3l-2 6.4Q19.6 20 18 20H5q-2 0-2-2Z"/></svg><span>选择视频</span></button>
         <button id="btnOpenSrt" title="挂载 SRT / VTT 字幕" aria-label="挂载字幕"><svg class="icon i-cc" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4.5h14q3 0 3 3v9q0 3-3 3H5q-3 0-3-3v-9q0-3 3-3ZM10 10a2.5 3 0 1 0 0 4m8-4a2.5 3 0 1 0 0 4"/></svg><span id="ccText">挂载字幕</span></button>
+        <button id="phoneButton" aria-label="手机审片" title="手机审片" aria-haspopup="dialog" disabled><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="5.5" y="2" width="13" height="20" rx="3"/><path d="M10 18.5h4M10 5h4" stroke-linecap="round"/></svg><span>手机审片</span></button>
         <button id="btnSearch" class="icon-btn" title="字幕稿检索  C / ⌘F" aria-expanded="false" aria-controls="cuePanel" aria-label="字幕稿检索"><svg class="icon i-search" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="10" r="6.7"/><path d="m15 15 6 6"/></svg></button>
       </div>
 
@@ -617,8 +668,10 @@ body.saving .shell:after{content:"正在保存批注…";position:fixed;backgrou
             <button id="btnReveal" disabled>在访达中显示审片文件夹<span class="spacer"></span><kbd>⌘⇧R</kbd></button>
             <button id="btnCompare" disabled>对照旧版批注核片…</button>
             <hr>
-            <button id="btnCopyAI" title="复制审片意见" disabled><svg class="icon i-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 8h9q2 0 2 2v9q0 2-2 2h-9q-2 0-2-2v-9q0-2 2-2ZM4 16q-1 0-1-2V5q0-2 2-2h9q2 0 2 1"/></svg>复制给 AI</button>
-            <button id="btnDownloadJson" title="导出含截图、JSON 和 Markdown 的审片副本" disabled><svg class="icon i-download" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2.5H6a2 2 0 0 0-2 2v15a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-11ZM14 3v6h5M12 10v7m-3-3 3 3 3-3"/></svg>导出审片副本</button>
+            <button id="btnCopyAI" title="复制当前视频的待改意见，跳过已完成的批注和草稿" disabled><svg class="icon i-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 8h9q2 0 2 2v9q0 2-2 2h-9q-2 0-2-2v-9q0-2 2-2ZM4 16q-1 0-1-2V5q0-2 2-2h9q2 0 2 1"/></svg>复制待改意见给 AI</button>
+            <button id="btnDownloadJson" title="仅导出待改意见、JSON 和对应截图" disabled><svg class="icon i-download" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2.5H6a2 2 0 0 0-2 2v15a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-11ZM14 3v6h5M12 10v7m-3-3 3 3 3-3"/></svg>导出待改意见…<span class="spacer"></span><small id="exportCount"></small></button>
+            <hr>
+            <button id="btnBackup" title="仅用于恢复，包含已完成批注和未提交草稿" disabled>备份全部记录…</button>
             <hr>
             <button id="btnKeys" title="查看快捷键"><svg class="icon i-keyboard" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h18q2 0 2 2v10q0 2-2 2H3q-2 0-2-2V7q0-2 2-2ZM5 9h.1m3.4 0h.1m3.4 0h.1m3.4 0h.1m3.4 0h.1M5 12.3h.1m3.4 0h.1m3.4 0h.1m3.4 0h.1m3.4 0h.1M8.5 15.6h7"/></svg>快捷键<span class="spacer"></span><kbd>?</kbd></button>
             <button id="btnClearCache" title="保留已保存的审片记录" aria-label="关闭视频并释放缓存"><svg class="icon i-trash" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3m3 0-.8 13q-.1 2-2 2H8.8q-1.9 0-2-2L6 6m4 4v7m4-7v7"/></svg>关闭视频并释放缓存<span class="spacer"></span><small id="cacheSize"></small></button>
@@ -824,7 +877,7 @@ body.saving .shell:after{content:"正在保存批注…";position:fixed;backgrou
           <div id="editBar" hidden><strong id="editTitle"></strong><button id="cancelEdit">取消编辑 <kbd>Esc</kbd></button></div>
           <div id="rangeChip" hidden><span id="rangeText"></span><button id="clearRange" aria-label="清除区间" title="清除区间">×</button></div>
           <div class="composer-meta">
-            <span class="at-time"><svg class="icon i-time" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 7v5l3.5 2"/></svg><span id="composerTc" class="composer-tc">00:00.00</span></span>
+            <button class="at-time" id="draftTime" title="批注时间" disabled><svg class="icon i-time" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 7v5l3.5 2"/></svg><span id="composerTc" class="composer-tc">00:00.00</span></button>
             <div class="range-buttons" role="group" aria-label="标记区间"><button id="markIn" title="标记入点  I" aria-label="标记入点">I</button><button id="markOut" title="标记出点  O" aria-label="标记出点">O</button></div>
             <div class="selector category"><select id="kindSelect" aria-label="修改分类" title="修改分类">
               <option value="修改文字/字幕">修改文字/字幕</option>
@@ -850,6 +903,41 @@ body.saving .shell:after{content:"正在保存批注…";position:fixed;backgrou
     </main>
   </div>
 
+  <dialog id="phoneDialog" aria-labelledby="phoneTitle">
+    <div class="dialog-top"><h2 id="phoneTitle">手机审片</h2><form method="dialog"><button aria-label="收起手机审片" class="icon-btn">✕</button></form></div>
+    <p id="phoneMovie"></p>
+    <div id="phoneSetup">
+      <p>两台设备连入同一 Wi-Fi，保持 Mac 唤醒。只共享当前视频、字幕和已提交的批注。</p>
+      <div id="phoneChoices" role="radiogroup" aria-label="手机播放方式">
+        <label><input type="radio" name="phoneQuality" id="phoneOriginal" checked>直接播放原片<small id="phoneOriginalHint">无需转码，扫码后即可看</small></label>
+        <label><input type="radio" name="phoneQuality" id="phoneProxy">720p 手机预览<small>适合播放卡顿时使用</small></label>
+      </div>
+      <p id="phoneChoiceHint">默认按需读取原片，无需等待整片转码。</p>
+    </div>
+    <div id="phonePair" hidden>
+      <img id="phoneQR" width="190" height="190" alt="iPhone 配对二维码">
+      <div><strong>用 iPhone 相机扫码</strong>
+      <p>先安装并信任本机证书<br>在 Safari 输入配对码</p>
+      <b id="phonePin"></b>
+      <p>3 分钟内有效 · 仅限一台手机<br>请勿转发二维码或配对码</p></div>
+    </div>
+    <section id="phoneConversion" hidden aria-label="手机预览进度">
+      <div><strong id="phonePhase">正在生成 720p 预览</strong><span id="phonePercent">0%</span></div>
+      <progress id="phoneBar" max="100" value="0" aria-labelledby="phonePhase"></progress>
+      <div><span id="phoneElapsed"></span><button id="phoneDirect" title="停止生成预览，改为共享原片并重新配对">改用原片并重新扫码</button></div>
+    </section>
+    <details id="phoneGuide">
+      <summary>首次扫码前，先在 iPhone 安装并信任证书</summary>
+      <p>① 点下方按钮，将选中的 .cer 证书隔空投送到自己的 iPhone。</p>
+      <button id="phoneCert">在访达显示公开证书</button><code id="phoneFingerprint"></code>
+      <p>② 核对 SHA-256 指纹，在 iPhone「设置 → 已下载描述文件」安装。<br>③ 前往「通用 → 关于本机 → 证书信任设置」，为对应的 Weixun Review 证书开启完全信任。</p>
+      <p>根证书信任对整台手机生效。只安装自己 Mac 生成并核对过的证书。Safari 出现证书警告时请停止，不要继续访问。</p>
+    </details>
+    <details id="phoneReset"><summary>更换已安装的证书</summary><p>证书过期、电脑改名或换网后无法连接时使用。更新后需在手机移除旧证书，再安装新证书。</p>
+        <label><input type="checkbox" id="phoneRenew"> 下一次准备证书或开启共享时更换证书</label></details>
+    <p id="phoneInfo" role="status"></p>
+    <div class="phoneButtons"><button id="phoneHide">收起</button><button id="phoneStart" class="primary">开启加密共享</button><button id="phoneStop" hidden>停止共享</button></div>
+  </dialog>
   <dialog id="shortcuts" aria-labelledby="keyHeader">
     <div class="dialog-top"><h2 id="keyHeader">快捷键</h2><form method="dialog"><button aria-label="关闭快捷键" class="icon-btn"><svg class="icon i-close" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button></form></div>
     <div class="key-grid">

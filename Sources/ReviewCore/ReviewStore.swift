@@ -31,6 +31,7 @@ struct Note: Codable {
     var shapes: [Shape]?
     var shot: String?
     var imageName: String { "shots/\(id).jpg" }
+    var isPending: Bool { status != "done" }
 }
 struct Draft: Codable {
     var text, kind: String
@@ -51,6 +52,13 @@ struct Session: Codable {
     var draft: Draft?
     var editDraft: Draft?
     var verified: [String:[Int]]?
+
+    /// Keep original IDs and timecodes. Drafts and comparison progress are private.
+    func pendingOnly() throws -> Session {
+        let pending = notes.filter(\.isPending)
+        guard !pending.isEmpty else { throw Issue("当前没有待改意见") }
+        return Session(notes:pending, nextId:nextId)
+    }
 }
 struct Document: Codable {
     var schemaVersion = 1
@@ -123,6 +131,10 @@ public final class ReviewStore {
         }
         return try Data(contentsOf:url)
     }
+    private func hasShot(_ url:URL) -> Bool {
+        guard let size=FileStamp.read(url)?.size else{return false}
+        return size>0 && size<64*1024*1024
+    }
     private func validate(_ s: Session) throws {
         guard s.nextId>0, s.nextId<1_000_000_000, s.notes.allSatisfy({ $0.id > 0 && $0.id < 1_000_000_000 && $0.seconds >= 0 && $0.seconds < 1e8
             && ($0.shot == nil || $0.shot == $0.imageName) }),
@@ -171,7 +183,7 @@ public final class ReviewStore {
         for i in s.notes.indices {
             let path = folder.appendingPathComponent(s.notes[i].imageName)
             try check(path)
-            if stale.contains(s.notes[i].id) || !files.fileExists(atPath:path.path) { s.notes[i].shot = nil }
+            if stale.contains(s.notes[i].id) || !hasShot(path) { s.notes[i].shot = nil }
         }
         let imageIDs = (try? files.contentsOfDirectory(atPath:shots.path))?.compactMap {
             $0.hasSuffix(".jpg") ? Int($0.dropLast(4)) : nil
@@ -194,7 +206,7 @@ public final class ReviewStore {
     public func saveDraftOnly(_ raw:String) throws {
         try check(folder)
         guard loaded, try read(details) == original[details] else {
-            throw Issue("草稿已在外部更改，已暂停保存。请导出副本后重新打开")
+            throw Issue("草稿已在外部更改，已暂停保存。请先备份全部记录再重新打开")
         }
         let update=try JSONDecoder().decode(DraftUpdate.self,from:Data(raw.utf8))
         var next=state
@@ -231,15 +243,17 @@ public final class ReviewStore {
     /// Commit text and strokes before extraction. Keep a failed replacement
     /// on disk but never advertise the obsolete JPEG as the edited frame.
     public func save(_ raw:String, compatibility:Bool=false, refreshShots:Set<Int>) throws -> Saved {
-        guard loaded, try snapshot() == original else { throw Issue("审片记录已在外部更改，已暂停保存。请导出副本后重新打开") }
-        var s = try JSONDecoder().decode(Session.self,from:Data(raw.utf8))
-        try validate(s)
+        try saveSession(decodedSession(raw),compatibility:compatibility,refreshShots:refreshShots)
+    }
+    private func saveSession(_ session:Session, compatibility:Bool, refreshShots:Set<Int>) throws -> Saved {
+        guard loaded, try snapshot() == original else { throw Issue("审片记录已在外部更改，已暂停保存。请先备份全部记录再重新打开") }
+        var s = session
         try files.createDirectory(at:shots, withIntermediateDirectories:true)
         var stale=refreshShots.union(state.pendingShots ?? []).intersection(s.notes.map(\.id))
         for i in s.notes.indices {
             let path = folder.appendingPathComponent(s.notes[i].imageName)
             try check(path)
-            s.notes[i].shot = !stale.contains(s.notes[i].id) && files.fileExists(atPath:path.path) ? s.notes[i].imageName : nil
+            s.notes[i].shot = !stale.contains(s.notes[i].id) && hasShot(path) ? s.notes[i].imageName : nil
         }
         try commit(s,stale:stale)
         let pending = s.notes.indices.filter { s.notes[$0].shot == nil }
@@ -269,16 +283,17 @@ public final class ReviewStore {
         return Saved(ids:s.notes.filter{$0.shot != nil}.map(\.id),missing:s.notes.filter{$0.shot == nil}.map(\.id))
     }
     private func makeMarkdown(_ notes: [Note]) -> String {
+        let pending = notes.filter(\.isPending)
         var lines = ["# 视频审片修改意见："+recordName,"",
                      "- 帧率：\u{60}\(String(format:"%g",fps)) fps\u{60}",
-                     "- 待改条数：\(notes.filter{$0.status != "done"}.count) / 总计 \(notes.count)","","---",""]
-        for n in notes.sorted(by:{($0.seconds,$0.id)<($1.seconds,$1.id)}) {
+                     "- 待改条数：\(pending.count)","","---",""]
+        for n in pending.sorted(by:{($0.seconds,$0.id)<($1.seconds,$1.id)}) {
             let mark = n.mark
             var box = "x=\(mark.x), y=\(mark.y)"
             if let w=mark.w, let h=mark.h { box += ", w=\(w), h=\(h)" }
             let times = n.time + (n.endTime.map { " → " + $0 } ?? "")
             let frames = String(n.frame) + (n.endFrame.map { "–\($0)" } ?? "")
-            lines += ["## #\(n.id) [\(times) · 第 \(frames) 帧] \(n.kind)" + (n.status == "done" ? "（已完成）" : ""),
+            lines += ["## #\(n.id) [\(times) · 第 \(frames) 帧] \(n.kind)",
                       "- **修改意见**：\(n.text)","- **画面位置（归一化 0~1）**：\u{60}\(box)\u{60}"]
             if let t=n.transcript?.text { lines.append("- **当时口播**："+t) }
             if let path=n.shot { lines.append("- **标注截图**：\u{60}"+path+"\u{60}") }
@@ -287,8 +302,19 @@ public final class ReviewStore {
         return lines.joined(separator:"\n")
     }
     public func text() throws -> String {
-        guard let data=try read(markdown) else { throw Issue("请先添加批注") }
-        return String(decoding:data,as:UTF8.self)
+        // A document written by older versions can have completed notes in REVIEW.md.
+        guard let data=try read(json) else { throw Issue("请先添加批注") }
+        let doc = try JSONDecoder().decode(Document.self, from:data)
+        return makeMarkdown(doc.notes)
+    }
+    private func decodedSession(_ raw:String) throws -> Session {
+        let session = try JSONDecoder().decode(Session.self,from:Data(raw.utf8))
+        try validate(session)
+        return session
+    }
+    public func pendingText(raw:String) throws -> String {
+        let session = try decodedSession(raw).pendingOnly()
+        return makeMarkdown(session.notes)
     }
     public func thumbnail(id:Int) throws -> String {
         "data:image/jpeg;base64," + (try thumbnailBytes(id:id,maxSize:260)).base64EncodedString()
@@ -318,21 +344,34 @@ public final class ReviewStore {
         try check(url)
         return try Shot.thumbnail(url,maxSize:maxSize)
     }
-    public func export(to parent:URL, raw:String) throws -> URL {
+    public func export(to parent:URL, raw:String, compatibility:Bool=false, refreshShots:Set<Int> = []) throws -> URL {
+        let pending = try decodedSession(raw).pendingOnly()
+        return try writeCopy(to:parent, session:pending, compatibility:compatibility, refreshShots:refreshShots,backup:false)
+    }
+    public func backup(to parent:URL, raw:String, compatibility:Bool=false, refreshShots:Set<Int> = []) throws -> URL {
+        let full = try decodedSession(raw)
+        return try writeCopy(to:parent, session:full, compatibility:compatibility, refreshShots:refreshShots,backup:true)
+    }
+    private func writeCopy(to parent:URL, session:Session, compatibility:Bool, refreshShots:Set<Int>,backup:Bool) throws -> URL {
         let dest = ReviewStore(movie:parent.appendingPathComponent(movie.lastPathComponent), fps:fps)
         guard !files.fileExists(atPath:dest.folder.path) else { throw Issue("此文件夹中已有同名审片记录，请另选目录") }
+        try check(folder)
+        try check(shots)
+        try files.createDirectory(at:dest.folder,withIntermediateDirectories:false)
         let export = ReviewStore(movie:movie, fps:fps, output:dest.folder)
         _ = try export.load()
-        let session = try JSONDecoder().decode(Session.self,from:Data(raw.utf8))
-        try validate(session)
-        try files.createDirectory(at:export.shots,withIntermediateDirectories:true)
-        let stale=Set(state.pendingShots ?? [])
-        for n in session.notes where !stale.contains(n.id) {
+        try files.createDirectory(at:export.shots,withIntermediateDirectories:false)
+        let stale=refreshShots.union(state.pendingShots ?? [])
+        for n in session.notes where n.shot == n.imageName && !stale.contains(n.id) {
             let src=folder.appendingPathComponent(n.imageName)
-            if let bytes=try read(src) { try bytes.write(to:export.folder.appendingPathComponent(n.imageName),options:.withoutOverwriting) }
+            // Treat an unreadable source as missing. saveSession commits text and
+            // private drafts before trying to regenerate unavailable frames.
+            if hasShot(src),let bytes=try? read(src) {
+                try bytes.write(to:export.folder.appendingPathComponent(n.imageName),options:.withoutOverwriting)
+            }
         }
-        let saved = try export.save(raw)
-        if !saved.missing.isEmpty { throw Issue("已导出文字，部分截图未完成") }
+        let saved = try export.saveSession(session,compatibility:compatibility,refreshShots:[])
+        if !saved.missing.isEmpty { throw Issue(backup ? "记录和草稿已备份，部分截图未生成" : "已导出待改意见，部分截图未生成") }
         return export.folder
     }
     private init(movie:URL,fps:Double,output:URL) {

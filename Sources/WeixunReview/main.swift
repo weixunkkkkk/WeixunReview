@@ -51,6 +51,7 @@ final class DropWebView: WKWebView {
     var web:DropWebView!
     let film=Movie()
     var store:ReviewStore?
+    var phoneShare:PhoneShare?
     var reference:ReviewReference?
     lazy var resumeAfterNote = isTesting ? true : (defaults.object(forKey:"resumeAfterNote") as? Bool ?? true)
     var currentID:UUID?
@@ -62,9 +63,23 @@ final class DropWebView: WKWebView {
     }()
     var project=""
     var scriptReady=false, switching=false, exiting=false
+    // File availability can take seconds on detached volumes. Later actions
+    // supersede these checks without making the user wait for the old disk.
+    private(set) var navigationRequest=UUID()
+    @discardableResult func beginNavigation()->UUID {
+        navigationRequest=UUID()
+        return navigationRequest
+    }
     var pending:[URL]=[]
     var srtURL:URL?
     var timerInFlight=false
+    #if REVIEW_QA
+    let reviewPasteboard = NSPasteboard.withUniqueName()
+    var testExportFolder:URL?
+    var beforeEntryCheck:((UUID) async -> Void)?
+    #else
+    var reviewPasteboard:NSPasteboard { .general }
+    #endif
     let defaults=UserDefaults.standard
     enum Theme:String { case light,dark }
     enum LibraryLayout:String { case list,grid }
@@ -91,6 +106,9 @@ final class DropWebView: WKWebView {
     }
     func applicationDidFinishLaunching(_ notification:Notification){
         NSApp.setActivationPolicy(.regular)
+        NSWorkspace.shared.notificationCenter.addObserver(self,selector:#selector(phoneSleep(_:)),name:NSWorkspace.willSleepNotification,object:nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self,selector:#selector(phoneSleep(_:)),name:NSWorkspace.sessionDidResignActiveNotification,object:nil)
+        DistributedNotificationCenter.default().addObserver(self,selector:#selector(phoneSleep(_:)),name:Notification.Name("com.apple.screenIsLocked"),object:nil)
         applyTheme()
         setupMenus()
         let screen=NSScreen.main?.visibleFrame ?? NSRect(x:0,y:0,width:1440,height:900)
@@ -144,11 +162,13 @@ final class DropWebView: WKWebView {
             pending=CommandLine.arguments.dropFirst().filter{$0.hasPrefix("/")}.map{URL(fileURLWithPath:$0)}
         }
         mount()
+        if !isTesting,CommandLine.arguments.contains("--show-phone-certificate") {revealPhoneCertificate()}
     }
     func mount(){
         do {
             guard let dir=Bundle.main.resourceURL else { throw Issue("应用资源目录不存在") }
             let page=try String(contentsOf:dir.appendingPathComponent("index.html"),encoding:.utf8)
+            let drawing=try String(contentsOf:dir.appendingPathComponent("drawing.js"),encoding:.utf8)
             let js=try String(contentsOf:dir.appendingPathComponent("review.js"),encoding:.utf8)
             let home=try String(contentsOf:dir.appendingPathComponent("library.js"),encoding:.utf8)
             let motion=try String(contentsOf:dir.appendingPathComponent("motion.js"),encoding:.utf8)
@@ -158,7 +178,7 @@ final class DropWebView: WKWebView {
                          .replacingOccurrences(of:"__LAYOUT__",with:libraryLayout.rawValue)
                          .replacingOccurrences(of:"__MOTION__",with:animationsEnabled ? "on":"off")
                          .replacingOccurrences(of:"/*MOTION_STYLE*/",with:style)
-                         .replacingOccurrences(of:"/*REVIEW_SCRIPT*/",with:[motion,js,home].joined(separator:"\n"))
+                         .replacingOccurrences(of:"/*REVIEW_SCRIPT*/",with:[motion,drawing,js,home].joined(separator:"\n"))
             web.loadHTMLString(html,baseURL:nil)
         } catch { showError(error) }
     }
@@ -166,6 +186,8 @@ final class DropWebView: WKWebView {
         decisionHandler(action.request.url?.absoluteString=="about:blank" && action.targetFrame?.isMainFrame==true ? .allow:.cancel)
     }
     func webViewWebContentProcessDidTerminate(_ webView:WKWebView) {
+        beginNavigation()
+        stopPhone()
         _=film.pause()
         scriptReady=false
         pending=[store?.movie,srtURL].compactMap{$0}
@@ -187,12 +209,13 @@ final class DropWebView: WKWebView {
     func windowShouldClose(_ sender:NSWindow)->Bool {
         guard !switching,!exiting else{return false}
         if store != nil { goHome() }
-        else { sender.orderOut(nil) }
+        else { beginNavigation(); sender.orderOut(nil) }
         return false
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication)->Bool {false}
     func applicationShouldTerminate(_ sender:NSApplication)->NSApplication.TerminateReply {
         if switching || exiting {return .terminateCancel}
+        stopPhone()
         guard scriptReady, store != nil else {return .terminateNow}
         exiting=true
         Task {
@@ -206,7 +229,7 @@ final class DropWebView: WKWebView {
                 unlock()
                 let alert=NSAlert()
                 alert.messageText="还有批注未能保存"
-                alert.informativeText="可以返回审片台，在右上角「⋯」导出审片副本。"
+                alert.informativeText="可以返回审片台，在右上角「⋯」选择「备份全部记录」，保留批注和草稿。"
                 alert.addButton(withTitle:"返回审片台")
                 alert.addButton(withTitle:"放弃未保存的修改并退出")
                 sender.reply(toApplicationShouldTerminate:alert.runModal() == .alertSecondButtonReturn)
@@ -302,9 +325,16 @@ final class DropWebView: WKWebView {
     func attach(_ url:URL) async {
         do {
             let text=try readSRT(url)
-            guard store != nil else { srtURL=url;notify("已选择字幕，接下来请打开视频");return }
-            let n=try await js("return window.useCaptions(text)",args:["text":text]) as? Int ?? 0
-            if n>0 {srtURL=url; rememberCaption()}
+            guard !switching else {notify("视频正在切换，请稍后挂载字幕");return}
+            let session=project
+            guard store != nil else {
+                let valid=try await js("return window.validCaptions(text,Infinity)",args:["text":text]) as? Bool
+                guard session==project,!switching else{return}
+                guard valid==true else {notify("没有找到可用的字幕");return}
+                srtURL=url;notify("已选择字幕，接下来请打开视频");return
+            }
+            let n=try await js("return window.useCaptions(text,id)",args:["text":text,"id":session]) as? Int ?? 0
+            if n>0,session==project {srtURL=url; rememberCaption()}
         }catch{ showError(error) }
     }
     func rememberCaption(){
@@ -332,11 +362,15 @@ final class DropWebView: WKWebView {
             accept(queued)
         }
     }
-    func switchMovie(_ url:URL?,caption:URL?=nil, link:HistoryItem?=nil) async {
+    func switchMovie(_ url:URL?,caption:URL?=nil,selected:HistoryItem?=nil,
+                     relinking:Bool=false,request:UUID?=nil) async {
         guard !switching,!exiting else{return}
         #if REVIEW_QA
         if let url, !url.deletingLastPathComponent().lastPathComponent.hasPrefix("review-qa-"){return}
         #endif
+        let navigation=request ?? beginNavigation()
+        guard navigation==navigationRequest else{return}
+        stopPhone()
         switching=true
         defer{
             unlock()
@@ -344,6 +378,7 @@ final class DropWebView: WKWebView {
         }
         do {
             try await flushPage()
+            guard navigation==navigationRequest else{return}
             rememberTime()
             guard let url else {
                 film.unload()
@@ -353,12 +388,13 @@ final class DropWebView: WKWebView {
                 await showHistory()
                 return
             }
+            let stamp=await Task.detached(priority:.userInitiated){FileStamp.read(url)}.value
+            if relinking && stamp==nil {throw Issue("请选择本地视频文件")}
             let info=try await MovieInfo.read(url)
+            guard navigation==navigationRequest else{return}
             let lib=library
-            let existing=try await fileTask{try lib.find(url)}
-            if let link,let existing,existing.id != link.id {throw Issue("所选视频已关联其他记录")}
-            let record=link ?? existing
-            if let record, link==nil, !isTesting,record.stamp != nil,!record.playable {
+            let record=try await fileTask{try lib.find(url,selected:selected,relinking:relinking)}
+            if let record,!relinking,!isTesting,(record.removed || (record.stamp != nil && record.stamp != stamp)) {
                 throw Issue("原路径下的视频已更换。请从首页重新关联，防止批注错位")
             }
             let newStore=ReviewStore(movie:url,fps:info.fps,linked:record)
@@ -369,19 +405,36 @@ final class DropWebView: WKWebView {
             }
             let matching=supportedCaptions.map{url.deletingPathExtension().appendingPathExtension($0)}
             let previous=record?.subtitle ?? (defaults.dictionary(forKey:"captions")?[url.path] as? String).map{URL(fileURLWithPath:$0)}
-            let chosen=caption ?? (store==nil ? srtURL:nil) ?? previous.flatMap{FileManager.default.fileExists(atPath:$0.path) ? $0:nil} ?? matching.first{FileManager.default.fileExists(atPath:$0.path)}
-            var srt="", warning=""
-            if let chosen {do {srt=try readSRT(chosen)}catch{warning=error.localizedDescription}}
+            let preferred=caption ?? (store==nil ? srtURL:nil)
+            var chosen:URL?, srt="", warning="", tried=Set<URL>()
+            let candidates=[preferred,previous].compactMap{$0}+matching
+            for candidate in candidates where tried.insert(candidate).inserted {
+                if candidate != preferred && !FileManager.default.fileExists(atPath:candidate.path){continue}
+                do {
+                    let text=try readSRT(candidate)
+                    let valid=try await js("return window.validCaptions(text,duration)",args:["text":text,"duration":info.duration]) as? Bool
+                    guard valid==true else {throw Issue("字幕中没有本片可用的时间段")}
+                    chosen=candidate;srt=text
+                    if !warning.isEmpty {warning="所选字幕不可用，已挂载 "+candidate.lastPathComponent}
+                    break
+                }catch{warning=error.localizedDescription}
+            }
             let last=isTesting ? 0 : record?.time ?? (defaults.dictionary(forKey:"positions")?[url.path] as? Double ?? 0)
             let start=last < info.lastFrame-0.1 ? max(0,last):0
             var entry=record ?? HistoryItem(store:newStore)
-            entry.video=url;entry.stamp=FileStamp.read(url);entry.removed=false
+            let checkMedia=relinking || record?.duration==0
+            try entry.update(session,matching:checkMedia ? (info.duration,info.fps):nil)
+            entry.video=url;entry.stamp=stamp;entry.removed=false
             entry.subtitle=srt.isEmpty ? nil:chosen
             entry.lastSeen=Date()
             entry.duration=info.duration;entry.fps=info.fps;entry.width=info.width;entry.height=info.height
-            try entry.update(session)
             let saved=entry
-            try await fileTask{try lib.put(saved)}
+            guard navigation==navigationRequest else{return}
+            try await fileTask {
+                guard FileStamp.read(url)==stamp else{throw Issue("视频已变化，请重新打开")}
+                try lib.saveOpened(saved,replacing:record,relinking:relinking)
+            }
+            guard navigation==navigationRequest else{return}
             currentID=entry.id
             project=UUID().uuidString
             store=newStore
@@ -452,6 +505,30 @@ extension ReviewApp {
         }
         guard let store, id==project else{replyHandler(nil,"视频已经切换");return}
         switch op {
+        case "phoneStart","phoneUseOriginal":
+            Task {
+                guard id==project else{fail(Issue("视频已经切换"));return}
+                let replace=op=="phoneUseOriginal"
+                if replace {
+                    guard phoneShare?.percent != nil else{fail(Issue("预览会话已结束"));return}
+                    // Changing which file is shared always invalidates the old
+                    // pairing. A phone cannot upgrade its own access.
+                    stopPhone(notify:false)
+                }
+                do {
+                    done(try await startPhone(preview:!replace && body["preview"] as? Bool==true,
+                                              renew:!replace && body["renew"] as? Bool==true))
+                } catch {fail(error)}
+            }
+        case "phoneProgress":
+            guard let share=phoneShare else{fail(Issue("共享已停止"));return}
+            done(share.progress ?? ["percent":100])
+        case "phoneStop":stopPhone(notify:false);done(true)
+        case "phoneCertificate":
+            Task {
+                do {done(try await phoneCertificate(renew:body["renew"] as? Bool==true))}
+                catch {fail(error)}
+            }
         case "bounds":
             if let x=body["x"] as? Double,let y=body["y"] as? Double,let w=body["w"] as? Double,let h=body["h"] as? Double {
                 let origin=web.convert(NSPoint(x:x,y:y+h),to:window.contentView)
@@ -496,17 +573,22 @@ extension ReviewApp {
             let archive=library, current=currentID, compatibility=film.alternate != nil, time=film.time
             Task {
                 do {
-                    let result=try await fileTask {
+                    let (result,indexSaved)=try await fileTask {
                         let receipt=try store.save(raw,compatibility:compatibility,refreshShots:refresh)
+                        // The review folder is already durable. A stale home index must
+                        // not trap the editor in a retry loop on close or quit.
                         if let current {
-                            var item=try archive.item(current)
-                            item.time=time
-                            try item.update(raw,readyShots:receipt.ids)
-                            try archive.put(item)
+                            do {
+                                var item=try archive.item(current)
+                                guard item.folder==store.folder,item.video==store.movie else{return (receipt,false)}
+                                item.time=time
+                                try item.update(raw,readyShots:receipt.ids)
+                                try archive.put(item)
+                            }catch{return (receipt,false)}
                         }
-                        return receipt
+                        return (receipt,true)
                     }
-                    done(["ids":result.ids,"missing":result.missing])
+                    done(["ids":result.ids,"missing":result.missing,"indexSaved":indexSaved])
                 }catch{fail(error)}
             }
         case "thumbnail":
@@ -518,34 +600,49 @@ extension ReviewApp {
             NSWorkspace.shared.activateFileViewerSelecting([store.folder.appendingPathComponent("notes.json")])
             done(true)
         case "copy":
+            guard let raw=body["raw"] as? String else {replyHandler(nil,"需要批注内容");return}
             Task{
                 do{
-                    let text=try await fileTask{try store.text()}
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(text,forType:.string)
+                    let text=try await fileTask{try store.pendingText(raw:raw)}
+                    guard id==project else {throw Issue("视频已经切换")}
+                    reviewPasteboard.clearContents()
+                    guard reviewPasteboard.setString(text,forType:.string) else {throw Issue("复制失败，请重试")}
                     done(true)
                 }catch{fail(error)}
             }
-        case "export":
+        case "export","backup":
             guard let raw=body["raw"] as? String else {replyHandler(nil,"需要批注内容");return}
-            let panel=NSOpenPanel()
-            panel.canChooseDirectories=true
-            panel.canChooseFiles=false
-            panel.canCreateDirectories=true
-            panel.prompt="导出副本"
-            panel.message="选择保存位置，将创建独立的 .review 文件夹"
-            panel.beginSheetModal(for:window){ response in
-                guard response == .OK,let url=panel.url else {done(false);return}
-                Task { @MainActor in
-                    do {
-                        let target=try await fileTask{try store.export(to:url,raw:raw)}
-                        NSWorkspace.shared.activateFileViewerSelecting([target])
-                        done(true)
-                    } catch {fail(error)}
-                }
+            let backup=op=="backup", compatibility=film.alternate != nil
+            let refresh=Set(body["refreshShots"] as? [Int] ?? [])
+            Task {
+                guard let url=await copyDestination(backup:backup) else {done(false);return}
+                guard id==project else {replyHandler(nil,"视频已经切换");return}
+                do {
+                    let target=try await fileTask{
+                        if backup {return try store.backup(to:url,raw:raw,compatibility:compatibility,refreshShots:refresh)}
+                        return try store.export(to:url,raw:raw,compatibility:compatibility,refreshShots:refresh)
+                    }
+                    if !isTesting {NSWorkspace.shared.activateFileViewerSelecting([target])}
+                    done(true)
+                }catch{fail(error)}
             }
         default: replyHandler(nil,"未知操作")
         }
+    }
+    private func copyDestination(backup:Bool) async -> URL? {
+        #if REVIEW_QA
+        return testExportFolder
+        #else
+        let panel=NSOpenPanel()
+        panel.canChooseDirectories=true
+        panel.canChooseFiles=false
+        panel.canCreateDirectories=true
+        panel.prompt=backup ? "备份全部记录":"导出待改意见"
+        panel.message=backup ? "备份全部批注、截图和草稿，供自己恢复记录。"
+                             : "只导出待改意见和对应截图。已完成的批注和草稿留在本机。"
+        guard await panel.beginSheetModal(for:window) == .OK else{return nil}
+        return panel.url
+        #endif
     }
     func pick(captions:Bool){
         guard !isTesting else {return}
@@ -598,6 +695,7 @@ extension ReviewApp {
         f.addItem(withTitle:"导入审片记录…",action:#selector(pickRecords),keyEquivalent:"i").target=self
         f.addItem(withTitle:"打开视频…",action:#selector(chooseMovie),keyEquivalent:"o").target=self
         f.addItem(withTitle:"挂载字幕…",action:#selector(chooseSRT),keyEquivalent:"O").target=self
+        f.addItem(withTitle:"在访达显示手机审片证书",action:#selector(revealPhoneCertificate),keyEquivalent:"").target=self
         f.addItem(withTitle:"最近审片",action:nil,keyEquivalent:"").submenu=recentMenu
         refreshHistory()
         f.addItem(withTitle:"保存审片记录",action:#selector(saveNotes),keyEquivalent:"s").target=self

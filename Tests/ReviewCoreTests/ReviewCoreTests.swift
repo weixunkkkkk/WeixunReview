@@ -54,6 +54,56 @@ final class ReviewCoreTests {
         check(try Data(contentsOf:alt)==old)
         check(try Data(contentsOf:movie) != old)
     }
+    func testSelectedHistoryOpen() throws {
+        let root=try folder(), index=root.appendingPathComponent("index")
+        let lib=ReviewLibrary(root:index)
+        func makeReview(_ name:String) throws -> ReviewStore {
+            let movie=root.appendingPathComponent(name+".mp4")
+            try Data(name.utf8).write(to:movie)
+            let store=ReviewStore(movie:movie,fps:30)
+            _=try store.load()
+            _=try store.save(draft.replacingOccurrences(of:"未提交",with:name))
+            return store
+        }
+        let first=try makeReview("第一份"), second=try makeReview("第二份")
+        let old=try lib.importFolder(first.folder)
+        var moved=old
+        moved.video=second.movie
+        moved.stamp=FileStamp.read(second.movie)
+        try lib.saveOpened(moved,replacing:old,relinking:true)
+        expectFailure {try lib.find(first.movie,selected:old)}
+        let other=try lib.importFolder(second.folder)
+        expectFailure {try lib.find(second.movie)}
+        expectFailure {try lib.find(second.movie,selected:moved,relinking:true)}
+        expectFailure {try lib.find(first.movie,selected:other)}
+        for selected in [other,moved] {
+            let found=try lib.find(second.movie,selected:selected)!
+            check(found.id==selected.id && found.folder==selected.folder)
+            let session=try ReviewStore(movie:second.movie,fps:30,linked:found).load()
+            check(session.contains(selected.id==other.id ? "第二份":"第一份"))
+            try lib.saveOpened(found,replacing:selected)
+        }
+        let pending=try lib.find(first.movie,selected:moved,relinking:true)!
+        _=try lib.removeRecords([pending.id])
+        expectFailure {try lib.saveOpened(old,replacing:pending,relinking:true)}
+        let remaining=try ReviewLibrary(root:index).items()
+        check(remaining.map(\.id)==[other.id])
+        check(try lib.find(second.movie)?.id==other.id)
+        check(try first.load().contains("第一份"))
+    }
+    func testRelinkRangeAndRate() throws {
+        var entry=HistoryItem(store:ReviewStore(movie:try folder().appendingPathComponent("片段.mp4"),fps:30))
+        let range=sample.replacingOccurrences(of:#""id":4"#,with:#""id":4,"endSeconds":18.5,"endFrame":555,"endTime":"00:18.15""#)
+        // The import has only a frame rate and its first note starts at 12.1 s.
+        expectFailure {try entry.update(range,matching:(15,30))}
+        expectFailure {try entry.update(range,matching:(20,25))}
+        check(entry.notes.isEmpty)
+        try entry.update(range,matching:(18.5,30))
+        check(entry.notes.first?.endTime=="00:18.15")
+        entry.duration=20
+        expectFailure {try entry.update(range,matching:(19,30))}
+        try entry.update(range,matching:(20,29.97))
+    }
     func testCachedPosterOffline() throws {
         let root=try folder()
         let src=root.appendingPathComponent("片子.mp4")
@@ -163,6 +213,10 @@ final class ReviewCoreTests {
         check([file,poster].map(FileStamp.read)==changed)
         check(try lib.item(entry.id).id==entry.id)
         check(try ReviewLibrary(root:index).items().count==2)
+        try lib.refreshForHome()
+        check(try lib.items().count==2)
+        try lib.verifyIndexUnchanged()
+        check([file,poster].map(FileStamp.read)==changed)
     }
     func testMissingNotesPreventsTrash() throws {
         let root=try folder()
@@ -206,11 +260,138 @@ final class ReviewCoreTests {
         check(false == doc.contains("shapes"))
         check(doc.contains("替换特写"))
         _=try s.save(sample.replacingOccurrences(of:"open",with:"done"))
-        check(try s.text().contains("已完成"))
+        let done=try s.text()
+        check(!done.contains("替换特写") && !done.contains("测试口播") && !done.contains("## #4"))
+        let full=try JSONSerialization.jsonObject(with:Data(s.load().utf8)) as! [String:Any]
+        check((full["notes"] as? [[String:Any]])?.first?["status"] as? String == "done")
+        _=try s.save(sample)
+        check(try s.text().contains("替换特写"))
+    }
+    func testEmptyPendingDelivery() throws {
+        let s=ReviewStore(movie:try folder().appendingPathComponent("Demo.mp4"),fps:30)
+        _=try s.load()
         let other=try folder()
-        let copy=try s.export(to:other,raw:draft)
+        for raw in [draft,sample.replacingOccurrences(of:"open",with:"done")] {
+            expectFailure {try s.pendingText(raw:raw)}
+            expectFailure {try s.export(to:other,raw:raw)}
+            check(try FileManager.default.contentsOfDirectory(atPath:other.path).isEmpty)
+        }
+        let copy=try s.backup(to:other,raw:draft)
         check(FileManager.default.fileExists(atPath:copy.appendingPathComponent("notes.json").path))
-        expectFailure { try s.export(to:other,raw:draft) }
+        check(try ReviewStore(movie:other.appendingPathComponent("Demo.mp4"),fps:30).load().contains("未提交"))
+        expectFailure {try s.backup(to:other,raw:draft)}
+    }
+    private func mixedSession() throws -> (ReviewStore,String) {
+        let store=ReviewStore(movie:try folder().appendingPathComponent("Demo.mp4"),fps:30)
+        let raw=##"""
+        {"nextId":10,"notes":[
+          {"id":4,"time":"00:12.03","frame":363,"seconds":12.1,"endTime":"00:18.15","endFrame":555,"endSeconds":18.5,
+           "text":"修改区间","kind":"画面","status":"open","mark":{"x":0.1,"y":0.2},"transcript":{"text":"区间口播"},
+           "shot":"shots/4.jpg","shapes":[{"type":"rect","color":"#ff4d4f","x1":0.1,"y1":0.2}]},
+          {"id":7,"time":"00:09.00","frame":270,"seconds":9,"text":"旧意见","kind":"声音","status":"done",
+           "mark":{"x":0.3,"y":0.4},"transcript":{"text":"旧版台词"},"shot":"shots/7.jpg",
+           "shapes":[{"type":"arrow","color":"#ff4d4f","x1":0.3,"y1":0.4}]},
+          {"id":9,"time":"00:04.00","frame":120,"seconds":4,"text":"修改片头","kind":"字幕","status":"open",
+           "mark":{"x":0.5,"y":0.6},"shot":"shots/9.jpg","shapes":[]}
+        ],"draft":{"kind":"字幕","text":"新建草稿","seconds":3,"shapes":[]},
+          "editDraft":{"kind":"声音","text":"编辑草稿","editingId":7,"seconds":9,"shapes":[]},
+          "verified":{"other-cut":[7]}}
+        """##
+        let shots=store.folder.appendingPathComponent("shots")
+        try FileManager.default.createDirectory(at:shots,withIntermediateDirectories:true)
+        for id in [4,7,9] {
+            try Data("image-\(id)".utf8).write(to:shots.appendingPathComponent("\(id).jpg"))
+        }
+        _=try store.load()
+        _=try store.save(raw)
+        return (store,raw)
+    }
+    func testPendingDelivery() throws {
+        let (store,raw)=try mixedSession()
+        let parent=try folder(), fm=FileManager.default
+        let files=["notes.json","REVIEW.md",".weixun-state.json","shots/4.jpg","shots/7.jpg","shots/9.jpg"]
+            .map{store.folder.appendingPathComponent($0)}
+        let before=files.map(FileStamp.read)
+        let output=try store.export(to:parent,raw:raw)
+        let shots=output.appendingPathComponent("shots")
+        check(try fm.contentsOfDirectory(atPath:shots.path).sorted()==["4.jpg","9.jpg"])
+        for id in [4,9] {
+            check(try Data(contentsOf:shots.appendingPathComponent("\(id).jpg"))==Data("image-\(id)".utf8))
+        }
+        let data=try Data(contentsOf:output.appendingPathComponent("notes.json"))
+        let doc=try JSONSerialization.jsonObject(with:data) as! [String:Any]
+        let notes=doc["notes"] as! [[String:Any]]
+        check(doc["schemaVersion"] as? Int==1 && notes.count==2)
+        check(notes.allSatisfy{$0["status"] as? String=="open" && $0["shapes"]==nil})
+        check(!String(decoding:data,as:UTF8.self).contains("草稿"))
+        check(notes.compactMap{$0["id"] as? Int}.sorted()==[4,9])
+        guard let range=notes.first(where:{$0["id"] as? Int==4}) else{throw Issue("区间批注缺失")}
+        check(range["endFrame"] as? Int==555 && range["shot"] as? String=="shots/4.jpg")
+        let state=try Data(contentsOf:output.appendingPathComponent(".weixun-state.json"))
+        let details=try JSONSerialization.jsonObject(with:state) as! [String:Any]
+        let shapes=details["shapes"] as! [String:Any]
+        check((details["nextId"] as? Int ?? 0)>9)
+        check(shapes["4"] != nil && shapes["7"]==nil && String(decoding:state,as:UTF8.self).contains("rect"))
+        check(details["draft"]==nil && details["editDraft"]==nil && details["verified"]==nil)
+        let md=try String(contentsOf:output.appendingPathComponent("REVIEW.md"))
+        for text in [try store.text(),try store.pendingText(raw:raw),md] {
+            check(text.contains("修改片头") && text.contains("修改区间") && text.contains("区间口播"))
+            check(text.contains("00:12.03 → 00:18.15") && text.contains("shots/4.jpg"))
+            guard let first=text.range(of:"## #9 "),let last=text.range(of:"## #4 ") else{throw Issue("批注编号缺失")}
+            check(first.lowerBound < last.lowerBound)
+            check(!text.contains("旧意见") && !text.contains("旧版台词") && !text.contains("shots/7.jpg") && !text.contains("草稿"))
+        }
+        expectFailure {try store.export(to:parent,raw:raw)}
+        check(files.map(FileStamp.read)==before)
+        let review=try ReviewStore(movie:store.movie,fps:30).load()
+        check(review.contains("旧意见") && review.contains("编辑草稿") && review.contains("other-cut"))
+        let reader=ReviewStore(movie:parent.appendingPathComponent("Next.mp4"),fps:30)
+        let ref=try reader.reference(at:store.folder)
+        check(ref.notes.map(\.id)==[9,7,4] && ref.notes[1].status=="done")
+        check(try reader.reference(at:output).notes.map(\.id)==[9,4])
+        // A missing screenshot on a completed note must not block delivery.
+        try fm.moveItem(at:store.folder.appendingPathComponent("shots/7.jpg"),to:parent.appendingPathComponent("offline.jpg"))
+        _=try store.export(to:folder(),raw:raw)
+    }
+    func testUnreadableShotBackup() throws {
+        let (store,raw)=try mixedSession(), parent=try folder(), fm=FileManager.default
+        let broken=store.folder.appendingPathComponent("shots/4.jpg")
+        try fm.moveItem(at:broken,to:parent.appendingPathComponent("original.jpg"))
+        try fm.createDirectory(at:broken,withIntermediateDirectories:false)
+        let kept=broken.appendingPathComponent("keep")
+        try Data("keep".utf8).write(to:kept)
+        func decode(_ store:ReviewStore)throws -> [String:Any] {
+            try JSONSerialization.jsonObject(with:Data(store.load().utf8)) as! [String:Any]
+        }
+        let restored=try decode(store)["notes"] as! [[String:Any]]
+        check(restored.first{$0["id"] as? Int==4}?["shot"]==nil)
+        do {
+            _=try store.backup(to:parent,raw:raw)
+            throw Issue("expected partial backup")
+        } catch {check(error.localizedDescription.contains("草稿已备份"))}
+        let target=ReviewStore(movie:parent.appendingPathComponent("Demo.mp4"),fps:30)
+        let copy=try decode(target), notes=copy["notes"] as! [[String:Any]]
+        check(notes.count==3 && (copy["draft"] as? [String:Any])?["text"] as? String=="新建草稿")
+        check((copy["editDraft"] as? [String:Any])?["editingId"] as? Int==7)
+        check(notes.first{$0["id"] as? Int==4}?["shot"]==nil && notes.first{$0["id"] as? Int==7}?["shot"] != nil)
+        check(try String(contentsOf:kept)=="keep")
+    }
+    func testBackupAfterConflict() throws {
+        let (store,raw)=try mixedSession()
+        let md=store.folder.appendingPathComponent("REVIEW.md")
+        try Data("旧意见".utf8).write(to:md)
+        let latest=raw.replacingOccurrences(of:"修改片头",with:"刚提交的修改")
+        expectFailure {try store.save(latest)}
+        let text=try store.pendingText(raw:latest)
+        check(text.contains("刚提交的修改") && !text.contains("旧意见"))
+        let parent=try folder()
+        let copy=try store.backup(to:parent,raw:latest)
+        let reopened=try ReviewStore(movie:parent.appendingPathComponent("Demo.mp4"),fps:30).load()
+        for value in ["刚提交的修改","旧意见","arrow","新建草稿","编辑草稿","other-cut"] {
+            check(reopened.contains(value))
+        }
+        check(try FileManager.default.contentsOfDirectory(atPath:copy.appendingPathComponent("shots").path).sorted()==["4.jpg","7.jpg","9.jpg"])
+        check(try String(contentsOf:md)=="旧意见")
     }
     func testExternalChangeAndMalformedFiles() throws {
         let s=ReviewStore(movie:try folder().appendingPathComponent("a.mp4"),fps:30)
@@ -326,7 +507,10 @@ final class ReviewCoreTests {
         try FileManager.default.moveItem(at:movie,to:movie.appendingPathExtension("offline"))
         check(try store.save(raw,refreshShots:[4]).missing==[4])
         check(try Data(contentsOf:shot)==updated)
-        _=try store.load()
+        let reloaded=try store.load()
+        let destination=try folder()
+        expectFailure {try store.export(to:destination,raw:reloaded)}
+        check(!FileManager.default.fileExists(atPath:destination.appendingPathComponent("Edited.review/shots/4.jpg").path))
         check(try store.save(raw).missing==[4])
     }
     func testReadOnlyComparison() throws {
@@ -356,9 +540,15 @@ final class ReviewCoreTests {
         let suite=ReviewCoreTests()
         try suite.testDraftDoesNotBecomeInstruction()
         try suite.testMissingFrameStillSavesAndRestores()
+        try suite.testEmptyPendingDelivery()
+        try suite.testPendingDelivery()
+        try suite.testUnreadableShotBackup()
+        try suite.testBackupAfterConflict()
         try suite.testExternalChangeAndMalformedFiles()
         try suite.testRejectsSymlinksAndUnexpectedPaths()
         try suite.testLibraryAndIdentity()
+        try suite.testSelectedHistoryOpen()
+        try suite.testRelinkRangeAndRate()
         try suite.testMissingNotesPreventsTrash()
         try suite.testCachedPosterOffline()
         try suite.testRemoveRecords()
@@ -367,6 +557,6 @@ final class ReviewCoreTests {
         try suite.testRangeCompatibility()
         try suite.testRefreshShots()
         try suite.testReadOnlyComparison()
-        print("PASS 13 storage tests including record removal and failed writes")
+        print("PASS 19 storage tests including record selection, relinking, pending-only delivery and complete backup")
     }
 }
